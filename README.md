@@ -58,7 +58,7 @@ Only `plugin/` is published; its `files` allowlist keeps everything else out of 
 
 ## Install and verify
 
-Version **0.2.0**. The latest `tripo-cli` is required: run `tripo --version` and
+Version **0.2.1**. The latest `tripo-cli` is required: run `tripo --version` and
 compare it with `npm view tripo-cli version`; if it is missing or older, stop and,
 with the user's consent, install `npm install -g tripo-cli@latest`, then check the
 version again.

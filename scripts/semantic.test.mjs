@@ -11,11 +11,11 @@ const capability = existsSync(resolve(root, refPath)) ? read(refPath) : main;
 const all = [main, game, capability].join('\n');
 
 test('release metadata and shared regional package stay consistent', () => {
-  assert.equal(JSON.parse(read('plugin/package.json')).version, '0.2.0');
+  assert.equal(JSON.parse(read('plugin/package.json')).version, '0.2.1');
   const current = read('CHANGELOG.md').split(/^## /m)[1];
-  assert.match(current, /^0\.2\.0\n/);
-  assert.ok(read('README.md').includes('0.2.0'), 'README.md must name the version');
-  for (const [name, text] of [['package', all + read('plugin/README.md')], ['README.md', read('README.md')], ['CHANGELOG 0.2.0', current]]) {
+  assert.match(current, /^0\.2\.1\n/);
+  assert.ok(read('README.md').includes('0.2.1'), 'README.md must name the version');
+  for (const [name, text] of [['package', all + read('plugin/README.md')], ['README.md', read('README.md')], ['CHANGELOG 0.2.1', current]]) {
     assert.doesNotMatch(text, /local candidate|not yet published|unreleased|unpublished/i, name);
     assert.doesNotMatch(text, /\bPreview\b/, name);
   }
@@ -52,7 +52,7 @@ test('P2 is the P-series default; P1 only when the user names or picks it', () =
   assert.match(flat(game), /an optional lower cost alternative \(30–50 generation credits\), used only when the user names it or picks it/);
   assert.match(flat(read('README.md')), /P1 is used only when the user names it or picks it/);
   assert.match(flat(read('plugin/README.md')), /P1 is used only when you name it or pick it/);
-  assert.match(flat(read('CHANGELOG.md').split(/^## /m)[1]), /P-series default; P1 is used only when the user names it or picks it/);
+  assert.match(flat(read('CHANGELOG.md').split(/^## /m).find(entry => entry.startsWith('0.2.0\n')) ?? ''), /P-series default; P1 is used only when the user names it or picks it/);
   for (const line of all.split('\n').filter(l => /^tripo (?:generate|make) /.test(l))) {
     assert.ok(!line.includes('--model tripo-p1'), `P1 must not be a generic example: ${line}`);
   }
@@ -70,8 +70,8 @@ test('processing and image lifecycle match the candidate contract', () => {
   assert.doesNotMatch(all, /CLI.{0,35}(?:validation.{0,15})?rejects (?:it|v3\.5)|default v2\.5 rig|biped rig is v1\.0|default\s+humanoid rig[^\n]*v1\.0/i);
   for (const id of ['banana', 'banana_pro', 'banana2']) assert.ok(capability.includes('`'+id+'`'));
   assert.doesNotMatch(capability, /`gemini-(?:2\.5-flash|3-pro|3\.1-flash)`/);
-  assert.match(capability, /chat_image_1` (?:was )?retired[^\n]*2026-10-23/);
-  assert.match(capability, /chat_image_1\.5[^\n]*2026-12-01/);
+  assert.match(capability, /`chat_image_1` and `chat_image_1\.5` are retired/);
+  assert.doesNotMatch(capability, /retires on 2026-12-01|v2\.5-20250123`[^|]*\| Legacy|`v1\.0-20250506` \(geometry/);
   assert.match(capability, /smart_uv[\s\S]*no atlas image/);
   assert.match(capability, /\| `uv` \|/);
   assert.match(all, /Do not add (?:a |an )?(?:separate|paid) UV task/);
