@@ -94,8 +94,8 @@ test('processing and image lifecycle match the candidate contract', () => {
   assert.doesNotMatch(all, /CLI.{0,35}(?:validation.{0,15})?rejects (?:it|v3\.5)|default v2\.5 rig|biped rig is v1\.0|default\s+humanoid rig[^\n]*v1\.0/i);
   for (const id of ['banana', 'banana_pro', 'banana2']) assert.ok(capability.includes('`'+id+'`'));
   assert.doesNotMatch(capability, /`gemini-(?:2\.5-flash|3-pro|3\.1-flash)`/);
-  assert.match(capability, /chat_image_1` (?:was )?retired[^\n]*2026-10-23/);
-  assert.match(capability, /chat_image_1\.5[^\n]*2026-12-01/);
+  assert.match(capability, /`chat_image_1` and `chat_image_1\.5` are retired/);
+  assert.doesNotMatch(capability, /retires on 2026-12-01|v2\.5-20250123`[^|]*\| Legacy|`v1\.0-20250506` \(geometry/);
   assert.match(capability, /smart_uv[\s\S]*no atlas image/);
   assert.match(capability, /\| `uv` \|/);
   assert.match(all, /Do not add (?:a |an )?(?:separate|paid) UV task/);

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+- Drop retired models: generation and texture `tripo-v2.5` (`v2.5-20250123`),
+  segmentation `v1.0-20250506` (segment is `v2.0-20260430` only) and image models
+  `chat_image_1` / `chat_image_1.5`; tripo-cli 0.11.5 rejects them. Rig `rig-v2.5`
+  (`v2.5-20260210`) and mesh completion `v1.0-20250506` are unchanged.
+
 ## 0.2.0
 
 - Add a Tripo 3D workspace in the right sidebar. Estimate a retexture, rig, or

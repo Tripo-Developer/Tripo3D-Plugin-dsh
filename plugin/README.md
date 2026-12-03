@@ -11,12 +11,12 @@ USDZ/3MF for games, film, AR and 3D printing. Works with both Tripo regions
 ## Install
 
 Use DSH `0.2.2-rc.5` or later. In the desktop app, open **Plugins → Add plugin**,
-enter `@vastai/tripo-dsh@0.2.0`, choose **Install**, then **Enable now**.
+enter `@vastai/tripo-dsh@0.2.1`, choose **Install**, then **Enable now**.
 
 From a terminal:
 
 ```bash
-dsh plugin --profile desktop add @vastai/tripo-dsh@0.2.0
+dsh plugin --profile desktop add @vastai/tripo-dsh@0.2.1
 ```
 
 Reopen Desktop after a terminal installation. For a Web installation, use

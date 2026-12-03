@@ -1,6 +1,6 @@
 {
   "name": "@vastai/tripo-dsh",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Tripo 3D for DeepSeek Harness. Generate models, compare textures, inspect rigs and play animations in the DSH workspace. Includes Tripo CLI skills for both China mainland and international accounts.",
   "keywords": [
     "dsh-plugin",
