@@ -629,21 +629,23 @@ function NextStepCard({ proposal, decision, summary, fallback, act, openTask, on
       setPending(false)
     }
   }
-  return <section className="tripo-dsh-card">
-    <header>
+  return <>
+    <header className="tripo-dsh-card-header">
       <span>Tripo 3D · {t(`stage_${step.operation}`)}</span>
       {phase && <span role="status">{t(`card_${phase}`)}</span>}
     </header>
-    {summary}
-    {error && <p role="alert">{t('cardFailed')}</p>}
-    {offer && <footer>
-      <Button variant="ghost" size="sm" disabled={pending} onClick={() => run('dismiss')}>{t('cardDismiss')}</Button>
-      <Button variant="primary" size="sm" disabled={pending} onClick={() => run('run')}>{t(pending ? 'cardPricing' : 'cardRun')}</Button>
-    </footer>}
-    {phase === 'submitted' && decision.data?.taskId && <footer>
-      <Button variant="outline" size="sm" onClick={() => openTask(nextStepReceipt(decision.data))}>{t('view')}</Button>
-    </footer>}
-  </section>
+    <div className="tripo-dsh-card-body">
+      {summary}
+      {error && <p role="alert">{t('cardFailed')}</p>}
+      {offer && <footer>
+        <Button variant="ghost" size="sm" disabled={pending} onClick={() => run('dismiss')}>{t('cardDismiss')}</Button>
+        <Button variant="primary" size="sm" disabled={pending} onClick={() => run('run')}>{t(pending ? 'cardPricing' : 'cardRun')}</Button>
+      </footer>}
+      {phase === 'submitted' && decision.data?.taskId && <footer>
+        <Button variant="outline" size="sm" onClick={() => openTask(nextStepReceipt(decision.data))}>{t('view')}</Button>
+      </footer>}
+    </div>
+  </>
 }
 
 function commandValue(reply) {
@@ -919,10 +921,11 @@ export async function apply(ctx) {
       .tripo-dsh-badge { display: inline-flex; color: var(--dsw-alias-label-tertiary); }
       .tripo-dsh-command { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
       .tripo-dsh-command .tripo-dsh-task { margin: 0; }
-      .tripo-dsh-card { display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
-      .tripo-dsh-card header { display: flex; justify-content: space-between; gap: 8px; color: var(--dsw-alias-label-secondary); }
-      .tripo-dsh-card p[role="alert"] { margin: 0; color: var(--dsw-alias-label-tertiary); }
-      .tripo-dsh-card footer { display: flex; justify-content: flex-end; gap: 8px; }
+      .tripo-dsh-card-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; padding: 12px 20px 0; font-size: 12px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
+      .tripo-dsh-card-header [role="status"] { color: var(--dsw-alias-label-primary); }
+      .tripo-dsh-card-body { padding: 12px 20px 20px; }
+      .tripo-dsh-card-body p[role="alert"] { margin: 12px 0 0; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary); }
+      .tripo-dsh-card-body footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
       .tripo-dsh-command .tripo-dsh-task > span { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
       .tripo-dsh-result { padding: 10px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); border-radius: 8px; }
       .tripo-dsh-texture { display: flex; flex-direction: column; gap: 12px; margin: 0; }

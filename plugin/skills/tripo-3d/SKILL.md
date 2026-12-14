@@ -462,7 +462,8 @@ clicked. Instead:
   the step's own field: `prompt` for texture or generate, `bodyType` for rig
   (`biped`, `quadruped`, …), `preset` for retarget (`preset:walk`, …), `faceLimit`
   for decimate, `format` for convert (`fbx`, `obj`, `usdz`, …). Write the title and
-  brief in the user's language and put the list price in the brief. A click prices
+  a one- or two-sentence brief in the user's language: what the step changes and its
+  list price, without internal terms such as dry-run or field names. A click prices
   the step again and asks the user to approve it before anything is paid. Offer at
   most one card per answer, and never offer again a card the user declined or
   dismissed.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2
+
+- The `tripo_next_step` action card has a header with the step and its status,
+  padded content, and a left-aligned expand toggle.
+- The skill asks for a one- or two-sentence card brief with the list price,
+  without internal terms.
+
 ## 0.2.1
 
 - Drop retired models: generation and texture `tripo-v2.5` (`v2.5-20250123`),
