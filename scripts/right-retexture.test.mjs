@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -10,6 +10,7 @@ const sourceTaskId = '2121a32d-4b39-45c2-b54a-591bca03d317'
 const childTaskId = 'af61d0ac-45bb-4b82-8acd-0d41732987ec'
 const rigTaskId = '80a8c656-d1ff-4d9c-a7f3-e4182b3799dd'
 const animationTaskId = '39075827-f365-4b05-bd7f-a9856a4b98c4'
+const convertTaskId = '65093687-0df3-4e87-a7d8-4e04c5f8ce5f'
 const profile = 'studio'
 const region = 'cn'
 const model = 'v3.5-20260506'
@@ -34,10 +35,10 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
   const sessionId = 'texture-owner'
   const session = { id: sessionId, seq: 3, header: { cwd: workdir, origin: 'user' },
     snapshotEvents(from = 0, until = 3) { return events.filter(event => event.seq >= from && event.seq < until) }, isOwnSeq: () => true }
-  const agent = { session }
+  const agent = { session, inject(message) { calls.injected.push(message) } }
   const otherAgent = { session: { ...session, id: 'other', snapshotEvents: () => [] } }
   const signal = new AbortController().signal
-  const calls = { approvals: [], plans: [], submissions: [], downloads: [], rigPlans: [], rigs: [], animationPlans: [], animations: [] }
+  const calls = { approvals: [], plans: [], submissions: [], downloads: [], rigPlans: [], rigs: [], animationPlans: [], animations: [], injected: [], generatePlans: [], generateSubmissions: [], decisions: [] }
   const identity = { region, profile, source: `profile:${profile}`, key: 'masked-original-account', balance: 100,
     api_base_url: 'https://example.invalid/' }
   const state = { childStatus: 'running', rigStatus: 'running', animationStatus: 'running' }
@@ -48,6 +49,21 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
       provide(key, value) { assert.equal(key, 'tripoTexture'); handler = value },
       typert: { register({ invocations }) { assert.deepEqual(invocations.map(method => method.method), ['quote', 'submit', 'versions', 'refresh']) } },
       effect() {},
+      inject(names, apply) {
+        if (names.includes('actionCards')) {
+          apply({
+            actionCards: { register(kind) { calls.card = kind; return () => {} }, record(owner, decision) { calls.decisions.push(decision) } },
+            effect(run) { return run() },
+          })
+          return
+        }
+        if (!names.includes('commands')) return
+        apply({
+          commands: { register(definition) { calls.command = definition; return () => {} } },
+          attachments: { imageHostPath: ref => ref.hostPath },
+          effect(run) { return run() },
+        })
+      },
       sessionController: { async resolveAgent(id) { return { agent: id === sessionId ? agent : otherAgent } } },
       shellEnv: { collect: () => ({ DSH_HOME: home }) },
       sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: workdir }) },
@@ -68,6 +84,8 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
               [childTaskId]: { status: state.childStatus },
               [rigTaskId]: { status: state.rigStatus, type: 'animate_rig', input: state.rigInput ?? { topology: rig?.bodyType, model: rig?.model } },
               [animationTaskId]: { status: state.animationStatus, type: 'animate_retarget' },
+              ...(state.generateId ? { [state.generateId]: { status: state.generateStatus ?? 'running' } } : {}),
+              [convertTaskId]: { status: state.convertStatus ?? 'running', type: 'convert_model' },
             }
             assert.ok(tasks[id])
             data = { task_id: id, ...tasks[id] }
@@ -75,7 +93,7 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
               assert.notEqual(id, sourceTaskId)
               assert.equal(data.status, 'success')
               const name = id === childTaskId ? 'retexture' : id === rigTaskId ? 'rigged' : 'animated'
-              const path = `${argv[argv.indexOf('--out') + 1]}/${name}.glb`
+              const path = `${argv[argv.indexOf('--out') + 1]}/${id === convertTaskId ? 'model.fbx' : `${name}.glb`}`
               await writeFile(join(workdir, path), 'glTF texture')
               data.files = [path]
               calls.downloads.push(id)
@@ -108,15 +126,38 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
                 model: args[args.indexOf('--model') + 1], format: args[args.indexOf('--out-format') + 1] })
               assert.ok(args.includes('--no-wait'))
               data = { task_id: rigTaskId }
+            } else if (args.includes('--then') && args.some(arg => String(arg).startsWith('decimate:'))) {
+              calls.generatePlans.push(args)
+              data = { valid: true, warnings: ['chain legality unverified: upstream task type unknown for the fixture'], errors: [], steps: [{ endpoint: '/v3/mesh/decimate', payload: { input: '<upstream>', face_limit: Number(String(args.find(arg => String(arg).startsWith('decimate:'))).split('=')[1]) } }] }
+            } else if (args[3] === 'make' && !args.includes('--then')) {
+              const pictures = args.filter(arg => typeof arg === 'string' && /\.(png|jpe?g|webp)$/i.test(arg))
+              if (args.includes('--dry-run')) {
+                calls.generatePlans.push(args)
+                const endpoint = pictures.length > 1 ? '/v3/generation/multiview-to-model' : pictures.length === 1 ? '/v3/generation/image-to-model' : '/v3/generation/text-to-model'
+                const payload = pictures.length === 1 ? { input: `<upload:${pictures[0]}>`, texture: true, pbr: false, model: 'v3.1-20260211' }
+                  : pictures.length > 1 ? { inputs: pictures.map((path, index) => ({ [['front', 'left', 'back', 'right'][index]]: `<upload:${path}>` })), texture: true, pbr: false, model: 'P2' }
+                    : { prompt: args.at(-1), texture: args.includes('texture=true'), pbr: false, model: 'P2-20260801' }
+                data = { valid: true, warnings: [], errors: [], generation_credits_estimate: pictures.length ? 30 : 20, steps: [{ endpoint, payload }] }
+              } else {
+                calls.generateSubmissions.push(args)
+                data = { task_id: state.generateId }
+              }
+            } else if (args.includes('--then') && args.some(arg => String(arg).startsWith('convert:'))) {
+              data = { valid: true, warnings: [], errors: [], steps: [{ endpoint: '/v3/models/convert', payload: { input: '<upstream>', format: 'FBX' } }] }
+            } else if (args[3] === 'model' && args[4] === 'convert') {
+              data = { task_id: convertTaskId }
+            } else if (args[3] === 'mesh' && args[4] === 'decimate') {
+              data = { task_id: state.generateId }
             } else {
               assert.deepEqual(args.slice(3, 5), ['model', 'texture'])
               assert.deepEqual(args.slice(-2), ['--', sourceTaskId])
               const promptArg = args.find(arg => arg.startsWith('texture_prompt='))
               const text = JSON.parse(promptArg.slice('texture_prompt='.length)).text
+              const quality = args[args.indexOf('--texture-quality') + 1]
               if (args.includes('--dry-run')) {
                 calls.plans.push(text)
                 data = { valid: true, warnings: [], errors: [], steps: [{ endpoint: '/v3/models/texture', payload: {
-                  model, input: sourceTaskId, texture_quality: 'standard', pbr: false, texture_prompt: { text },
+                  model, input: sourceTaskId, texture_quality: quality, pbr: false, texture_prompt: { text },
                 } }] }
               } else {
                 assert.equal(args[args.indexOf('--model') + 1], model)
@@ -136,7 +177,7 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
       refresh: (selection = source) => handler.refresh(sessionId, selection, signal),
     }
   }
-  return { ...open(), open, state, calls, identity, modelPath }
+  return { ...open(), open, state, calls, identity, modelPath, agent }
 }
 
 test('a right-sidebar texture quote uses one native approval and adds the result without replacing the source', async t => {
@@ -154,6 +195,11 @@ test('a right-sidebar texture quote uses one native approval and adds the result
   const result = await submit(estimate.quoteId)
   assert.deepEqual(result, { sourceTaskId, taskId: childTaskId, region, profile, status: 'queued' })
   assert.deepEqual(calls.submissions, [prompt])
+  assert.equal(calls.injected.length, 1)
+  assert.equal(calls.injected[0].role, 'user')
+  assert.equal(calls.injected[0].source.kind, 'tripo-studio')
+  assert.equal(calls.injected[0].source.form, 'notice')
+  assert.match(calls.injected[0].content[0].text, new RegExp(childTaskId))
   assert.equal(calls.approvals.length, 1)
   const [{ questions: [question] }] = calls.approvals
   assert.equal(question.id, `tripo-workspace-${estimate.quoteId}`)
@@ -176,6 +222,34 @@ test('a right-sidebar texture quote uses one native approval and adds the result
   assert.equal((await open().versions({ sourceTaskId: childTaskId, region, profile })).versions[0].modelPath, complete.versions[0].modelPath)
   assert.deepEqual(calls.downloads, [childTaskId])
   assert.deepEqual(calls.submissions, [prompt])
+})
+
+test('a next-step card prices its step, asks for approval, and records the submitted task', async t => {
+  const { calls, agent } = await fixture(t)
+  const card = calls.card
+  assert.equal(card.action, 'tripo_next_step')
+  assert.deepEqual(Object.keys(card.verbs), ['run'])
+  assert.equal(card.details.safeParse({ operation: 'texture', taskId: 'not-a-task', region }).success, false)
+  assert.equal(card.details.safeParse({ operation: 'generate', prompt: ' ' }).success, false)
+  assert.deepEqual(card.details.safeParse({ operation: 'generate', prompt: ' a fox ', model: 'nope' }).data, { operation: 'generate', prompt: 'a fox' })
+  const details = card.details.safeParse({ operation: 'texture', taskId: sourceTaskId, region, profile, prompt }).data
+  const proposal = { cardId: 'card-1', turn: 1, action: card.action, title: 'Retexture', brief: '10 credits', details }
+
+  const result = await card.act(agent, proposal, 'run')
+  assert.equal(result.status, 'settled')
+  assert.equal(result.decision.phase, 'submitted')
+  assert.deepEqual(result.decision.data, { taskId: childTaskId, region, profile, operation: 'texture', credits: 10 })
+  assert.deepEqual(calls.decisions, [result.decision])
+  assert.deepEqual(calls.submissions, [prompt])
+  assert.equal(calls.approvals.length, 1)
+})
+
+test('a declined next-step card records the decline and charges nothing', async t => {
+  const { calls, agent } = await fixture(t, { approve: async ({ questions: [question] }) => choose(question.id, 'Cancel') })
+  const details = calls.card.details.safeParse({ operation: 'texture', taskId: sourceTaskId, region, profile, prompt }).data
+  const result = await calls.card.act(agent, { cardId: 'card-2', turn: 1, action: calls.card.action, title: '', brief: '', details }, 'run')
+  assert.equal(result.decision.phase, 'declined')
+  assert.deepEqual(calls.submissions, [])
 })
 
 test('a newer description, a concurrent duplicate, and a cancelled approval cannot charge', async t => {
@@ -374,4 +448,76 @@ test('one compatible preset uses the selected rig, dedicated approval and persis
   assert.equal(output.operation, 'retarget')
   assert.equal(output.preset, 'preset:walk')
   assert.match(output.modelPath, /\/animated\.glb$/)
+})
+
+test('a panel generation has no source task, notifies the model, and is listed with the other models', async t => {
+  const generateTaskId = '11111111-1111-4111-8111-111111111111'
+  const { quote, submit, versions, refresh, state, calls } = await fixture(t)
+  state.generateId = generateTaskId
+  const estimate = await quote({ operation: 'generate', prompt: 'A clay cat', sourceTaskId: undefined })
+  assert.equal(estimate.operation, 'generate')
+  assert.equal(estimate.prompt, 'A clay cat')
+  assert.equal(estimate.estimatedCredits, 20)
+  assert.equal(estimate.sourceTaskId, undefined)
+  const result = await submit(estimate.quoteId)
+  assert.equal(result.status, 'queued')
+  assert.equal(result.taskId, generateTaskId)
+  assert.equal(result.operation, 'generate')
+  assert.match(calls.injected.at(-1).content[0].text, new RegExp(generateTaskId))
+  state.generateStatus = 'success'
+  const done = await refresh({ sourceTaskId: generateTaskId, region, profile })
+  assert.match(done.source.modelPath, /\.glb$/)
+  const listed = await versions({})
+  assert.equal(listed.models.some(item => item.taskId === generateTaskId), true)
+})
+
+test('decimate uses the published list price and the panel command records the quote', async t => {
+  const { quote, state, calls, agent } = await fixture(t)
+  state.generateId = '11111111-1111-4111-8111-111111111111'
+  const estimate = await quote({ operation: 'decimate', prompt: undefined, faceLimit: 5000 })
+  assert.equal(estimate.operation, 'decimate')
+  assert.equal(estimate.estimatedCredits, 30)
+  assert.equal(estimate.faceLimit, 5000)
+  assert.equal(calls.submissions.length, 0)
+  const outcome = await calls.command.handler({ agent, rawInput: ` submit ${estimate.quoteId} `, attachments: [], signal: new AbortController().signal })
+  assert.equal(outcome.kind, 'success')
+  assert.match(outcome.text, new RegExp(`tripo-asset .*${state.generateId}`))
+})
+
+test('a conversion of a texture result keeps the history readable and downloads the export file', async t => {
+  const { quote, submit, refresh, state, calls } = await fixture(t)
+  await submit((await quote()).quoteId)
+  state.childStatus = 'success'
+  await refresh({ ...source, targetTaskId: childTaskId })
+  const estimate = await quote({ operation: 'convert', prompt: undefined, format: 'FBX', sourceTaskId: childTaskId, sourceSeq: undefined })
+  assert.equal(estimate.estimatedCredits, 5)
+  assert.equal((await submit(estimate.quoteId)).taskId, convertTaskId)
+  assert.match(calls.approvals.at(-1).questions[0].detail, /Convert existing model/)
+  state.convertStatus = 'success'
+  const done = await refresh({ sourceTaskId: childTaskId, region, profile, targetTaskId: convertTaskId })
+  const output = done.versions.at(-1)
+  assert.equal(output.inputTaskId, childTaskId)
+  assert.match(output.exportPath, /\/model\.fbx$/)
+})
+
+test('a viewer snapshot is saved beside its model and named by its stored format', async t => {
+  const { calls, agent, modelPath } = await fixture(t)
+  const workdir = agent.session.header.cwd
+  const run = (rawInput, hostPath) => calls.command.handler({ agent, rawInput,
+    attachments: hostPath ? [{ type: 'image', attachment: { hostPath } }] : [], signal: new AbortController().signal })
+  const png = join(workdir, 'shot.png')
+  await writeFile(png, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]))
+  const saved = await run(` snapshot ${JSON.stringify({ modelPath })}`, png)
+  assert.equal(saved.kind, 'success')
+  const { path } = JSON.parse(saved.text.split('\n').find(line => line.startsWith('tripo-snapshot ')).slice('tripo-snapshot '.length))
+  assert.match(path, new RegExp(`^${modelPath.split('/')[0]}/snapshot-\\d+\\.png$`))
+  assert.deepEqual([...await readFile(join(workdir, path))].slice(0, 4), [0x89, 0x50, 0x4e, 0x47])
+
+  const jpeg = join(workdir, 'shot.jpg')
+  await writeFile(jpeg, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0]))
+  const reencoded = await run(` snapshot ${JSON.stringify({ modelPath })}`, jpeg)
+  assert.match(reencoded.text, /snapshot-\d+\.jpg/)
+
+  assert.equal((await run(` snapshot ${JSON.stringify({ modelPath: '../outside.glb' })}`, png)).kind, 'error')
+  assert.equal((await run(` snapshot ${JSON.stringify({ modelPath })}`)).kind, 'error')
 })

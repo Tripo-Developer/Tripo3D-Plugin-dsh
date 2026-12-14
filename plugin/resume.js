@@ -22,10 +22,13 @@ function recoveryDirectory(dshEnv, sessionId) {
   return join(home, 'tripo-task-recovery-v1', owner)
 }
 
-function recoveryReceipt({ taskId, region, profile, status, progress, errorCode, seq }) {
+function recoveryReceipt({ taskId, region, profile, status, progress, errorCode, seq, operation, prompt }) {
+  const text = typeof prompt === 'string' && prompt.length <= 1000 && !prompt.includes('\0') ? prompt : undefined
   return { taskId, region, ...(profile ? { profile } : {}), status,
     ...(progress !== undefined ? { progress } : {}), ...(errorCode ? { errorCode } : {}),
-    ...(seq !== undefined ? { seq } : {}) }
+    ...(seq !== undefined ? { seq } : {}),
+    ...(typeof operation === 'string' && operation.length <= 16 ? { operation } : {}),
+    ...(text ? { prompt: text } : {}) }
 }
 
 async function saveReceipt(path, receipt, accountFingerprint) {

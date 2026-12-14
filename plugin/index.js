@@ -18,7 +18,7 @@ import { registerPaidTools } from './paid.js'
 import { registerRetextureRemote } from './retexture.js'
 import { registerTaskRecovery, registerTaskRecoveryRemote } from './resume.js'
 import { registerTaskTool } from './task.js'
-import { registerWorkspaceDemo } from './workspace.js'
+import { registerAssetProjection, registerWorkspaceDemo } from './workspace.js'
 export { Config } from './creator.js'
 
 const PROVIDER_NAME = 'tripo-3d'
@@ -97,7 +97,8 @@ export function apply(ctx, config) {
   ctx.inject(['tools', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory'], registerTaskTool)
   ctx.inject(['tools', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory'], registerBatchTool)
   ctx.inject(['tools', 'shell', 'shellEnv', 'sandboxPolicy', 'userQuestions'], registerPaidTools)
-  ctx.inject(['typert', 'sessionController', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory', 'userQuestions'], registerRetextureRemote)
+  ctx.inject(['typert', 'sessionController', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory', 'userQuestions'], scope => registerRetextureRemote(scope, config))
+  ctx.inject(['sessionProjections'], registerAssetProjection)
   ctx.inject(['agents', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory'], scope => {
     const recovery = registerTaskRecovery(scope)
     scope.inject(['typert', 'sessionController'], remote => registerTaskRecoveryRemote(remote, recovery))

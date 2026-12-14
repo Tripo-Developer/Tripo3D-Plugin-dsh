@@ -89,7 +89,7 @@ test('recognizes older owned GLB tool receipts and recovers the same source from
   const restarted = newExec('owned-session', [])
   const expected = { source: { ...original, modelPath: path, seq },
     versions: [{ taskId: childTaskId, ...selection, status: 'queued' }] }
-  assert.deepEqual(await readTextureVersions(ctx, restarted, {}), expected)
+  assert.deepEqual(await readTextureVersions(ctx, restarted, {}), { ...expected, models: [expected.source] })
   assert.deepEqual(await readTextureVersions(ctx, restarted, { ...selection, sourceTaskId: childTaskId }), expected)
   for (const input of [{ ...selection, region: 'ov' }, { ...selection, profile: 'another' }]) {
     assert.deepEqual(await readTextureVersions(ctx, restarted, input), { versions: [] })
@@ -130,7 +130,10 @@ test('registers parallel children without losing versions and restores both down
     assert.equal(await readFile(join(workspace, receipt.modelPath), 'utf8'), `different model bytes ${receipt.taskId}`)
   }
   assert.notEqual(withSource.source.modelPath, child.modelPath)
-  assert.deepEqual(await readTextureVersions(ctx, newExec('owned-session', []), {}), complete)
+  const listed = await readTextureVersions(ctx, newExec('owned-session', []), {})
+  const { models, ...rest } = listed
+  assert.deepEqual(rest, complete)
+  assert.deepEqual(models, [complete.source])
   assert.equal(calls.filter(command => command.includes('--download')).length, 2)
 })
 

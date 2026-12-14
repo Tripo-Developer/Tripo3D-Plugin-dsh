@@ -23,9 +23,29 @@ export function isTaskProfile(value) {
   return typeof value === 'string' && value.trim() === value && profileRegex.test(value)
 }
 
+export const generationModels = Object.freeze(['tripo-v3.1', 'tripo-v3.5', 'tripo-p2'])
+export const textureQualities = Object.freeze(['standard', 'detailed', 'extreme'])
+export const rigSpecs = Object.freeze(['tripo', 'mixamo', 'actorcore', 'unity', 'unreal', 'vrm'])
+export const convertFormats = Object.freeze(['GLTF', 'USDZ', 'FBX', 'OBJ', 'STL', '3MF'])
+const assetTools = new Set([taskToolName, submitToolName, batchToolName, batchSubmitToolName])
+
 export function isTaskModelPath(path, taskId) {
   return typeof path === 'string' && path.trim() === path && path.startsWith(`tripo-task-${taskId.slice(0, 8).toLowerCase()}-`)
     && /^tripo-task-[a-f0-9]{8}-[A-Za-z0-9]{6}\/[A-Za-z0-9_.-]+\.glb$/i.test(path)
+}
+
+export function isTaskPreviewPath(path, taskId) {
+  return typeof path === 'string' && path.trim() === path && path.startsWith(`tripo-task-${taskId.slice(0, 8).toLowerCase()}-`)
+    && /^tripo-task-[a-f0-9]{8}-[A-Za-z0-9]{6}\/preview\.png$/i.test(path)
+}
+
+export function isTaskExportPath(path, taskId) {
+  return typeof path === 'string' && path.trim() === path && path.startsWith(`tripo-task-${taskId.slice(0, 8).toLowerCase()}-`)
+    && /^tripo-task-[a-f0-9]{8}-[A-Za-z0-9]{6}\/[A-Za-z0-9_.-]+\.(?:fbx|obj|stl|gltf|usdz|3mf)$/i.test(path)
+}
+
+export function isImagePath(path) {
+  return typeof path === 'string' && path.trim() === path && path.length <= 4096 && !path.startsWith('-') && !/[\u0000\r\n]/.test(path)
 }
 
 export function readTaskReceipt(content) {
@@ -44,6 +64,8 @@ export function parseTaskReceipt(result) {
     || (result.profile !== undefined && !isTaskProfile(result.profile))
     || (result.progress !== undefined && (!Number.isFinite(result.progress) || result.progress < 0 || result.progress > 100))
     || (result.modelPath !== undefined && (result.status !== 'success' || !isTaskModelPath(result.modelPath, result.taskId)))
+    || (result.previewPath !== undefined && (result.status !== 'success' || !isTaskPreviewPath(result.previewPath, result.taskId)))
+    || (result.exportPath !== undefined && (result.status !== 'success' || !isTaskExportPath(result.exportPath, result.taskId)))
     || (result.error !== undefined && typeof result.error !== 'string')
     || (result.errorCode !== undefined && !taskErrorCodes.includes(result.errorCode))) return null
   return result
@@ -80,6 +102,7 @@ export const taskRecoveryEndpoint = {
 }
 
 export const textureRemotePackage = '@vastai/tripo-dsh-retexture'
+export const nextStepAction = 'tripo_next_step'
 export const rigBodyTypes = Object.freeze(['biped', 'quadruped', 'hexapod', 'octopod', 'avian', 'serpentine', 'aquatic', 'others'])
 export const retargetPresets = Object.freeze({
   biped: Object.freeze(['idle', 'walk', 'run', 'dive', 'climb', 'jump', 'slash', 'shoot', 'hurt', 'fall', 'turn'].map(name => `preset:${name}`)),
@@ -109,15 +132,52 @@ export function workspaceApprovalId(quoteId) {
   return `tripo-workspace-${quoteId}`
 }
 
-function validProcessingFields({ operation, bodyType, prompt, preset }, quote = false) {
-  if (operation === 'rig') return rigBodyTypes.includes(bodyType) && prompt === undefined && preset === undefined
-  if (operation === 'retarget') return isRetargetPreset(preset) && bodyType === undefined && prompt === undefined
+function validImagePaths(images) {
+  return Array.isArray(images) && images.length >= 1 && images.length <= 4 && images.every(isImagePath)
+}
+
+function validPrompt(prompt) {
+  return typeof prompt === 'string' && Boolean(prompt.trim()) && prompt.length <= 1000 && !prompt.includes('\0')
+}
+
+function validProcessingFields(value, quote = false) {
+  const { operation, bodyType, prompt, preset, quality, spec, faceLimit, format } = value
+  if (operation === 'rig') {
+    return rigBodyTypes.includes(bodyType) && prompt === undefined && preset === undefined
+      && (spec === undefined || (bodyType === 'biped' && rigSpecs.includes(spec)))
+  }
+  if (operation === 'retarget') return isRetargetPreset(preset) && bodyType === undefined && prompt === undefined && spec === undefined
+  if (operation === 'decimate') {
+    return prompt === undefined && bodyType === undefined && preset === undefined && spec === undefined
+      && Number.isSafeInteger(faceLimit) && faceLimit >= 500 && faceLimit <= 20000
+  }
+  if (operation === 'segment') return prompt === undefined && bodyType === undefined && preset === undefined && spec === undefined && faceLimit === undefined && format === undefined
+  if (operation === 'convert') return prompt === undefined && bodyType === undefined && preset === undefined && spec === undefined && convertFormats.includes(format)
+  if (operation === 'generate') {
+    const namedModel = value.model === undefined || (typeof value.model === 'string' && value.model.length > 0 && value.model.length <= 64)
+    return quote && bodyType === undefined && preset === undefined && namedModel
+      && (validPrompt(prompt) || validImagePaths(value.images))
+      && (value.texture === undefined || typeof value.texture === 'boolean')
+      && (value.images === undefined || validImagePaths(value.images))
+      && (prompt === undefined || validPrompt(prompt))
+  }
   return (operation === undefined || operation === 'texture') && bodyType === undefined && preset === undefined
-    && (!quote || (typeof prompt === 'string' && prompt.trim() && prompt.length <= 1000 && !prompt.includes('\0')))
+    && (quality === undefined || textureQualities.includes(quality))
+    && (!quote || validPrompt(prompt))
 }
 
 export function validateTextureSelection(value, { optional = false, quote = false, target = false } = {}) {
-  const allowed = ['sourceTaskId', 'region', 'profile', 'sourceSeq', ...(quote ? ['operation', 'prompt', 'bodyType', 'preset'] : []), ...(target ? ['targetTaskId'] : [])]
+  if (value?.operation === 'generate') {
+    const generateKeys = ['operation', 'prompt', 'model', 'texture', 'region', 'profile', 'images']
+    if (!quote || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !generateKeys.includes(key))
+      || !validProcessingFields(value, true)
+      || (value.region !== undefined && !taskRegions.includes(value.region))
+      || (value.profile !== undefined && !isTaskProfile(value.profile))) {
+      throw new TypeError('Enter a prompt of at most 1000 characters to generate a model.')
+    }
+    return value
+  }
+  const allowed = ['sourceTaskId', 'region', 'profile', 'sourceSeq', ...(quote ? ['operation', 'prompt', 'bodyType', 'preset', 'quality', 'spec', 'faceLimit', 'format'] : []), ...(target ? ['targetTaskId'] : [])]
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !allowed.includes(key))) {
     throw new TypeError('Invalid Tripo texture selection.')
   }
@@ -136,7 +196,8 @@ const textureVersionsCodec = recoveryCodec('TextureVersions', value => {
   if (!Array.isArray(value?.versions) || (value.source !== undefined && !parseTaskReceipt(value.source))
     || value.versions.some(receipt => !value.source || !parseTaskReceipt(receipt)
       || receipt.sourceTaskId !== value.source.taskId || receipt.region !== value.source.region || receipt.profile !== value.source.profile
-      || !validProcessingFields(receipt) || (['rig', 'retarget'].includes(receipt.operation) && !isTaskId(receipt.inputTaskId)))) {
+      || !validProcessingFields(receipt) || (['rig', 'retarget', 'decimate', 'segment', 'convert'].includes(receipt.operation) && !isTaskId(receipt.inputTaskId)))
+    || (value.models !== undefined && (!Array.isArray(value.models) || value.models.length > 64 || value.models.some(item => !parseTaskReceipt(item))))) {
     throw new TypeError('Invalid Tripo model versions.')
   }
   return value
@@ -157,7 +218,9 @@ function textureEndpoint(method, inputName, inputCodec, result) {
 export const textureEndpoints = [
   textureEndpoint('quote', 'input', recoveryCodec('TextureQuoteInput', value => validateTextureSelection(value, { quote: true })),
     recoveryCodec('TextureQuote', value => {
-      if (!isTaskId(value?.quoteId) || !isTaskId(value.sourceTaskId) || !taskRegions.includes(value.region)
+      const generate = value?.operation === 'generate'
+      if (!isTaskId(value?.quoteId) || (generate ? value.sourceTaskId !== undefined : !isTaskId(value.sourceTaskId))
+        || !taskRegions.includes(value.region)
         || (value.profile !== undefined && !isTaskProfile(value.profile))
         || !validProcessingFields(value, true) || typeof value.model !== 'string' || typeof value.pricing !== 'string'
         || !Number.isSafeInteger(value.estimatedCredits) || value.estimatedCredits <= 0 || !Number.isSafeInteger(value.expiresAt)) {
@@ -169,8 +232,10 @@ export const textureEndpoints = [
     if (!isTaskId(value)) throw new TypeError('An exact Tripo processing quote is required.')
     return value
   }), recoveryCodec('TextureSubmission', value => {
+    const generate = value?.operation === 'generate'
     if (!['queued', 'cancelled', 'expired', 'unavailable', 'alreadyUsed', 'unknown'].includes(value?.status)
-      || (value.status === 'queued' && (!parseTaskReceipt(value) || !isTaskId(value.sourceTaskId) || !validProcessingFields(value)))) {
+      || (value.status === 'queued' && (!parseTaskReceipt(value)
+        || (generate ? value.sourceTaskId !== undefined || !validProcessingFields({ ...value, operation: 'generate' }, true) : (!isTaskId(value.sourceTaskId) || !validProcessingFields(value)))))) {
       throw new TypeError('Invalid Tripo processing submission.')
     }
     return value
@@ -178,6 +243,15 @@ export const textureEndpoints = [
   textureEndpoint('versions', 'input', recoveryCodec('TextureVersionsInput', value => validateTextureSelection(value, { optional: true })), textureVersionsCodec),
   textureEndpoint('refresh', 'input', recoveryCodec('TextureRefreshInput', value => validateTextureSelection(value, { optional: true, target: true })), textureVersionsCodec),
 ]
+
+function withKeptFiles(chosen, fallback) {
+  if (!fallback) return chosen
+  let next = chosen
+  for (const key of ['previewPath', 'exportPath']) {
+    if (!next[key] && fallback[key] && next.status === 'success') next = { ...next, [key]: fallback[key] }
+  }
+  return next
+}
 
 export function latestTaskReceipt(previous, receipt, recovered = false) {
   if (!previous) return receipt
@@ -191,9 +265,9 @@ export function latestTaskReceipt(previous, receipt, recovered = false) {
   // Tool cards can mount out of order. Keep the completed state and its file across a pending replay.
   if (seq < previousSeq) {
     if (isTerminal && !wasTerminal && (hasNewFile || (!recovered && !receipt.modelPath))) {
-      return { ...receipt, ...(previous.errorCode ? { errorCode: previous.errorCode } : {}), seq: previous.seq }
+      return withKeptFiles({ ...receipt, ...(previous.errorCode ? { errorCode: previous.errorCode } : {}), seq: previous.seq }, previous)
     }
-    return previous.status === 'success' && hasNewFile ? { ...previous, modelPath: receipt.modelPath } : previous
+    return previous.status === 'success' && hasNewFile ? withKeptFiles({ ...previous, modelPath: receipt.modelPath }, receipt) : previous
   }
   if (seq === previousSeq && !recovered && !hasNewFile) return previous
   if (wasTerminal && (['queued', 'running'].includes(receipt.status) || (recovered && receipt.status === 'unknown'))) {
@@ -201,7 +275,7 @@ export function latestTaskReceipt(previous, receipt, recovered = false) {
   }
   const next = previous.modelPath && !receipt.modelPath && (receipt.status === 'success'
     || (receipt.status === 'unknown' && receipt.errorCode))
-    ? { ...receipt, status: 'success', modelPath: previous.modelPath } : receipt
+    ? withKeptFiles({ ...receipt, status: 'success', modelPath: previous.modelPath }, previous) : withKeptFiles(receipt, previous)
   const keys = Object.keys(next)
   return keys.length === Object.keys(previous).length && keys.every(key => Object.is(next[key], previous[key])) ? previous : next
 }
@@ -215,24 +289,99 @@ export function readBatchReceipts(content) {
   }
 }
 
-export function readAssetHistory(records) {
-  const calls = new Map()
-  const assets = new Map()
-  for (const { event } of records) {
-    if (event?.type === 'tool/call') {
-      calls.set(event.data.callId, event.data.name)
-    } else if (event?.type === 'tool/result') {
-      const { message } = event.data
-      if (message.isError) continue
-      const name = calls.get(message.toolCallId)
-      const receipts = name === batchToolName ? readBatchReceipts(message.content)
-        : name === taskToolName ? [readTaskReceipt(message.content)] : []
-      for (const receipt of receipts) {
-        if (receipt?.modelPath) assets.set(taskRecoveryKey(receipt), { ...receipt, seq: event.seq, time: event.time })
-      }
-    }
+export function emptyTripoAssets() {
+  const assets = []
+  return { calls: {}, commands: {}, assets, view: { assets } }
+}
+
+function addAsset(state, asset) {
+  const index = state.assets.findIndex(item => taskRecoveryKey(item) === taskRecoveryKey(asset))
+  const previous = index === -1 ? undefined : state.assets[index]
+  const merged = previous ? latestTaskReceipt(previous, asset) : asset
+  const nextAsset = { ...merged, time: asset.time ?? previous?.time, seq: asset.seq ?? merged.seq }
+  if (previous && JSON.stringify(previous) === JSON.stringify(nextAsset)) return state
+  const assets = previous ? state.assets.map((item, itemIndex) => itemIndex === index ? nextAsset : item) : [...state.assets, nextAsset]
+  return { ...state, assets, view: { assets } }
+}
+
+export function readTripoAssetLine(text) {
+  if (typeof text !== 'string') return null
+  const line = text.split('\n').find(item => item.startsWith('tripo-asset '))
+  if (!line) return null
+  try {
+    const value = JSON.parse(line.slice('tripo-asset '.length))
+    const receipt = parseTaskReceipt(value)
+    if (!receipt?.modelPath && !receipt?.exportPath) return null
+    return { ...receipt, ...(typeof value.prompt === 'string' ? { prompt: value.prompt } : {}), ...(typeof value.operation === 'string' ? { operation: value.operation } : {}) }
+  } catch {
+    return null
   }
-  return [...assets.values()]
+}
+
+export function foldTripoAssetEvent(state, event) {
+  if (!event || typeof event.type !== 'string') return state
+  if (event.type === 'tool/call') {
+    const id = event.data?.callId
+    if (id === undefined || state.calls[id] === event.data.name) return state
+    return { ...state, calls: { ...state.calls, [id]: event.data.name } }
+  }
+  if (event.type === 'tool/result') {
+    const message = event.data?.message
+    if (!message || message.isError) return state
+    const name = state.calls[message.source?.callId ?? message.toolCallId]
+    if (!assetTools.has(name)) return state
+    const receipts = name === batchToolName || name === batchSubmitToolName ? readBatchReceipts(message.content) : [readTaskReceipt(message.content)]
+    return receipts.reduce((next, receipt) => receipt?.modelPath || receipt?.exportPath
+      ? addAsset(next, { ...receipt, seq: event.seq, time: event.time }) : next, state)
+  }
+  if (event.type === 'command/run' && event.data?.name === 'tripo' && event.data.commandId !== undefined) {
+    if (state.commands[event.data.commandId]) return state
+    return { ...state, commands: { ...state.commands, [event.data.commandId]: true } }
+  }
+  if (event.type === 'command/done' && state.commands[event.data?.commandId]) {
+    const asset = readTripoAssetLine(event.data.text)
+    return asset ? addAsset(state, { ...asset, seq: event.seq, time: event.time }) : state
+  }
+  return state
+}
+
+export function parseTripoAssetState(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray(value.assets) || value.assets.length > 256) {
+    throw new TypeError('Invalid Tripo asset projection.')
+  }
+  const assets = value.assets.map(item => {
+    const receipt = parseTaskReceipt(item)
+    if (!receipt?.modelPath && !receipt?.exportPath) throw new TypeError('Invalid Tripo asset projection.')
+    return { ...receipt, ...(Number.isFinite(item.time) ? { time: item.time } : {}), ...(Number.isSafeInteger(item.seq) ? { seq: item.seq } : {}),
+      ...(typeof item.prompt === 'string' ? { prompt: item.prompt } : {}), ...(typeof item.operation === 'string' ? { operation: item.operation } : {}) }
+  })
+  const calls = {}
+  if (value.calls && typeof value.calls === 'object' && !Array.isArray(value.calls)) {
+    for (const [key, name] of Object.entries(value.calls)) if (typeof name === 'string' && assetTools.has(name)) calls[key] = name
+  }
+  const commands = {}
+  if (value.commands && typeof value.commands === 'object' && !Array.isArray(value.commands)) {
+    for (const [key, seen] of Object.entries(value.commands)) if (seen === true) commands[key] = true
+  }
+  return { calls, commands, assets, view: { assets } }
+}
+
+export function registerAssetProjection(ctx) {
+  ctx.effect(() => ctx.sessionProjections.register({
+    key: 'tripoAssets',
+    stateVersion: 1,
+    stateSchema: { parse: parseTripoAssetState },
+    init: emptyTripoAssets,
+    apply: foldTripoAssetEvent,
+    wire: {
+      viewSchema: { parse: value => (value && Array.isArray(value.assets) ? value : { assets: [] }) },
+      view: state => state.view,
+    },
+  }))
+}
+
+export function readAssetHistory(records) {
+  return records.reduce((state, record) => foldTripoAssetEvent(state, record?.event), emptyTripoAssets()).assets
 }
 
 export function workspaceGlbPath(address, sessionId) {

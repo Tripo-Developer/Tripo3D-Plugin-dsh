@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { lstat, mkdtemp, realpath, rmdir } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve } from 'node:path'
-import { isTaskId, isTaskModelPath, isTaskProfile, taskErrorCodes, taskRegions, taskStatuses, taskToolName } from './workspace.js'
+import { isTaskExportPath, isTaskId, isTaskModelPath, isTaskPreviewPath, isTaskProfile, taskErrorCodes, taskRegions, taskStatuses, taskToolName } from './workspace.js'
 
 const commandTimeoutMs = 120_000
 
@@ -98,18 +98,25 @@ async function downloadModel(ctx, query, receipt) {
     if (run.data?.task_id !== receipt.taskId || run.data?.status !== 'success') {
       return failure('invalidOutput', 'Tripo returned a different task or status during download. Query the original task again.')
     }
-    const path = Array.isArray(run.data.files)
-      ? run.data.files.find(file => typeof file === 'string' && /\.glb$/i.test(file))
-      : undefined
-    if (!path) return failure('invalidOutput', 'The task did not produce a GLB file. Check the task output format in Tripo.')
-    const model = resolve(canonicalRoot, path)
-    const modelPath = `${directoryName}/${basename(model)}`
-    if (model !== join(directory, basename(model)) || !isTaskModelPath(modelPath, receipt.taskId)
-      || !(await lstat(model)).isFile() || await realpath(model) !== model) {
-      return failure('invalidOutput', 'The downloaded model is not an allowed workspace file. Retry downloading this task ID.')
+    const files = Array.isArray(run.data.files) ? run.data.files : []
+    const saved = async (file, accept) => {
+      if (typeof file !== 'string') return undefined
+      try {
+        const absolute = resolve(canonicalRoot, file)
+        const relative = `${directoryName}/${basename(absolute)}`
+        if (absolute !== join(directory, basename(absolute)) || !accept(relative, receipt.taskId)) return undefined
+        if (!(await lstat(absolute)).isFile() || await realpath(absolute) !== absolute) return undefined
+        return relative
+      } catch {
+        return undefined
+      }
     }
+    const modelPath = await saved(files.find(file => typeof file === 'string' && /\.glb$/i.test(file)), isTaskModelPath)
+    const previewPath = await saved(files.find(file => typeof file === 'string' && /(?:^|\/)preview\.png$/i.test(file)), isTaskPreviewPath)
+    const exportPath = await saved(files.find(file => typeof file === 'string' && /\.(?:fbx|obj|stl|gltf|usdz|3mf)$/i.test(file)), isTaskExportPath)
+    if (!modelPath && !exportPath) return failure('invalidOutput', 'The task did not produce a model file. Check the task output format in Tripo.')
     query.signal.throwIfAborted()
-    return { ...receipt, modelPath }
+    return { ...receipt, ...(modelPath ? { modelPath } : {}), ...(previewPath ? { previewPath } : {}), ...(exportPath ? { exportPath } : {}) }
   } catch {
     query.signal.throwIfAborted()
     return failure('downloadFailed', 'The task succeeded, but its GLB could not be saved in this workspace. Retry downloading this task ID.')
@@ -190,6 +197,8 @@ export function registerTaskTool(ctx) {
           status: { type: 'string', enum: taskStatuses },
           progress: { type: 'number' },
           modelPath: { type: 'string' },
+          previewPath: { type: 'string' },
+          exportPath: { type: 'string' },
           error: { type: 'string' },
           errorCode: { type: 'string', enum: taskErrorCodes },
         },

@@ -1,8 +1,10 @@
 import {
   AnimationMixer, Box3, DirectionalLight, GridHelper, Group, HemisphereLight, LoadingManager,
-  LoopOnce, LoopRepeat, MathUtils, PerspectiveCamera, Scene, SkeletonHelper, Sphere, Vector3, WebGLRenderer,
+  LoopOnce, LoopRepeat, MathUtils, MeshNormalMaterial, MeshStandardMaterial, PMREMGenerator,
+  PerspectiveCamera, Scene, SkeletonHelper, Sphere, Vector3, WebGLRenderer,
 } from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 
@@ -78,10 +80,19 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
   host.append(canvas)
 
   const scene = new Scene()
-  scene.add(new HemisphereLight(0xffffff, 0x8b91a1, 2))
+  const hemisphere = new HemisphereLight(0xffffff, 0x8b91a1, 2)
+  scene.add(hemisphere)
   const light = new DirectionalLight(0xffffff, 3)
   light.position.set(3, 5, 4)
   scene.add(light)
+  const pmrem = new PMREMGenerator(renderer)
+  const environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture
+  pmrem.dispose()
+  const overrides = {
+    clay: new MeshStandardMaterial({ color: 0xc8c8c8, roughness: 0.75, metalness: 0 }),
+    normal: new MeshNormalMaterial(),
+  }
+  const originals = new Map()
 
   const camera = new PerspectiveCamera(42, 1, 0.01, 1000)
   const controls = new OrbitControls(camera, canvas)
@@ -102,6 +113,8 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
   let disposed = false
   let revision = 0
   let wireframe = false
+  let displayMode = 'textured'
+  let rotating = false
   let skeletonHelper
   let mixer
   let clips = []
@@ -116,16 +129,18 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     if (disposed || frame !== undefined) return
     frame = requestAnimationFrame(time => {
       frame = undefined
-      if (playing || play) {
+      const spinning = rotating && !play
+      if (playing || play || spinning) {
         // Limit jumps after the browser suspends frames in a background window.
         const delta = lastFrameTime === undefined ? 0 : Math.min((time - lastFrameTime) / 1000, 0.1)
         lastFrameTime = time
         if (play) stepPlay(delta)
-        mixer?.update(delta)
+        if (playing || play) mixer?.update(delta)
+        if (spinning) controls.update(delta)
       }
       if (disposed) return
       renderer.render(scene, camera)
-      if (playing || play) render()
+      if (playing || play || spinning) render()
     })
   }
 
@@ -139,7 +154,7 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     if (playing === enabled) return
     playing = enabled
     lastFrameTime = undefined
-    if (!playing) cancelFrame()
+    if (!playing && !rotating) cancelFrame()
     if (!disposed) onPlaybackChange?.(playing)
   }
 
@@ -433,9 +448,53 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     wireframe = enabled
     model?.scene.traverse(object => {
       if (!object.isMesh) return
-      for (const material of [object.material].flat()) material.wireframe = enabled
+      for (const material of [originals.get(object) ?? object.material].flat()) material.wireframe = enabled
     })
+    for (const material of Object.values(overrides)) material.wireframe = enabled
     render()
+  }
+
+  function setDisplayMode(mode) {
+    displayMode = overrides[mode] ? mode : 'textured'
+    model?.scene.traverse(object => {
+      if (!object.isMesh) return
+      if (!originals.has(object)) originals.set(object, object.material)
+      object.material = overrides[displayMode] ?? originals.get(object)
+    })
+    if (displayMode === 'textured') originals.clear()
+    render()
+  }
+
+  function setLighting(mode) {
+    scene.environment = mode === 'studio' ? environment : null
+    hemisphere.intensity = mode === 'studio' ? 1 : 2
+    light.intensity = mode === 'studio' ? 2 : 3
+    render()
+  }
+
+  function setAutoRotate(enabled) {
+    rotating = enabled
+    controls.autoRotate = enabled
+    lastFrameTime = undefined
+    if (!enabled && !playing && !play) cancelFrame()
+    render()
+  }
+
+  async function snapshot(background) {
+    if (!model || disposed) return
+    renderer.render(scene, camera)
+    // DSH keeps an attached PNG byte-for-byte only within its 2048 x 2048 pixel budget.
+    const scale = Math.min(1, Math.sqrt(4_000_000 / (canvas.width * canvas.height)))
+    const output = canvas.ownerDocument.createElement('canvas')
+    output.width = Math.floor(canvas.width * scale)
+    output.height = Math.floor(canvas.height * scale)
+    const context = output.getContext('2d')
+    context.fillStyle = background
+    context.fillRect(0, 0, output.width, output.height)
+    // The drawing buffer is only readable in the task that rendered it.
+    context.drawImage(canvas, 0, 0, output.width, output.height)
+    const blob = await new Promise(resolve => output.toBlob(resolve, 'image/png'))
+    return blob ?? undefined
   }
 
   function setSkeletonVisible(enabled) {
@@ -466,6 +525,8 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
       clips = []
       locomotion = undefined
     }
+    for (const [object, material] of originals) object.material = material
+    originals.clear()
     scene.remove(model.scene)
     releaseScenes(model.scenes)
     model = undefined
@@ -518,6 +579,7 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
         selectClip(0)
       }
       setWireframe(wireframe)
+      setDisplayMode(displayMode)
       if (view) restoreView(view)
       else reset()
       return {
@@ -531,6 +593,10 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     captureView,
     reset,
     setWireframe,
+    setDisplayMode,
+    setLighting,
+    setAutoRotate,
+    snapshot,
     setSkeletonVisible,
     selectClip,
     setPlaying,
@@ -544,6 +610,8 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
       controls.removeEventListener('change', render)
       controls.dispose()
       removeModel()
+      environment.dispose()
+      for (const material of Object.values(overrides)) material.dispose()
       renderer.dispose()
       renderer.forceContextLoss()
       canvas.remove()

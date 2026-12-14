@@ -46,6 +46,8 @@
           - id: tool-pwsh
             name: '@deepseek-ai/dsh-tool-pwsh'
             disabled: !!js process.platform !== 'win32'
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
           - id: tool-fs
             name: '@deepseek-ai/dsh-tool-fs'
             config:

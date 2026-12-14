@@ -12,7 +12,7 @@ await build({
   minify: true,
   format: 'cjs',
   jsx: 'automatic',
-  external: ['react', 'react/jsx-runtime'],
+  external: ['react', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives'],
   loader: { '.glb': 'binary' },
   legalComments: 'eof',
   banner: {

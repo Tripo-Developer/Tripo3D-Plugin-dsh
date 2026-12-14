@@ -448,9 +448,24 @@ UIs generally cannot preview binary meshes, so the link just looks broken when
 clicked. Instead:
 
 - show `preview.png` — images render fine;
+- in the Tripo 3D Creator preset, hand the finished file to the user with the present tool so DSH shows it as a deliverable card;
 - give the model's location as a plain path in backticks;
 - offer the next real action: reveal it in the file manager (`open -R <path>`
-  on macOS, `explorer /select,<path>` on Windows) or wire it into the project.
+  on macOS, `explorer /select,<path>` on Windows) or wire it into the project;
+- in DSH, when one paid Tripo step is the obvious next move, offer it as a card
+  instead of running it: end the answer with a fenced block whose language is
+  `action-card` and whose content is one JSON object
+  `{"action":"tripo_next_step","title":"…","brief":"…","details":{…}}`.
+  `details.operation` is `texture`, `rig`, `retarget`, `decimate`, `segment`,
+  `convert` or `generate`. Except for `generate`, also give the finished task's
+  `taskId`, `region` and `profile` (omit `profile` for the default account). Add
+  the step's own field: `prompt` for texture or generate, `bodyType` for rig
+  (`biped`, `quadruped`, …), `preset` for retarget (`preset:walk`, …), `faceLimit`
+  for decimate, `format` for convert (`fbx`, `obj`, `usdz`, …). Write the title and
+  brief in the user's language and put the list price in the brief. A click prices
+  the step again and asks the user to approve it before anything is paid. Offer at
+  most one card per answer, and never offer again a card the user declined or
+  dismissed.
 
 ## Reference
 

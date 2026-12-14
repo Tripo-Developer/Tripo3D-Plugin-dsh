@@ -57,7 +57,7 @@
     "@deepseek-ai/schemastery": "3.19.0"
   },
   "engines": {
-    "dsh": ">=0.2.2-rc.5"
+    "dsh": ">=0.2.2-rc.5 <0.4.0"
   },
   "dsh": {
     "client": {

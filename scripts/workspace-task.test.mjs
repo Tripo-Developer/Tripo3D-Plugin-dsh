@@ -6,7 +6,7 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { recordSubmittedTask, registerTaskRecovery, registerTaskRecoveryRemote } from '../plugin/resume.js'
 import { registerTaskTool } from '../plugin/task.js'
-import { latestTaskReceipt, readAssetHistory, readTaskReceipt, readWorkspaceModel, workspaceGlbPath } from '../plugin/workspace.js'
+import { foldTripoAssetEvent, latestTaskReceipt, readAssetHistory, readTaskReceipt, readTripoAssetLine, readWorkspaceModel, workspaceGlbPath, emptyTripoAssets } from '../plugin/workspace.js'
 
 const taskId = '2121a32d-4b39-45c2-b54a-591bca03d317'
 const otherTaskId = '08ffa228-6636-4c15-ada2-1b814a150bf5'
@@ -201,11 +201,15 @@ test('downloads only a successful task and returns a workspace-relative GLB in t
     const directory = command.match(/--out (tripo-task-[A-Za-z0-9-]+) --json/)[1]
     const modelPath = `${directory}/model.glb`
     await writeFile(join(cwd, modelPath), 'GLB fixture')
-    return reply({ task_id: taskId, status: 'success', files: [modelPath, `${directory}/preview.png`] })
+    await writeFile(join(cwd, `${directory}/preview.png`), 'PNG')
+    await writeFile(join(cwd, `${directory}/model.fbx`), 'FBX')
+    return reply({ task_id: taskId, status: 'success', files: [modelPath, `${directory}/preview.png`, `${directory}/model.fbx`] })
   }])
   const value = await tool.execute({ ...request, download: true }, exec)
   assert.equal(value.status, 'success')
   assert.equal(value.modelPath, `${(await readdir(root))[0]}/model.glb`)
+  assert.equal(value.previewPath, value.modelPath.replace(/model\.glb$/, 'preview.png'))
+  assert.equal(value.exportPath, value.modelPath.replace(/model\.glb$/, 'model.fbx'))
   assert.deepEqual(readTaskReceipt(tool.output.render(request, value)), value)
   assert.match(calls[2], new RegExp(`^tripo task get ${taskId} --download --out tripo-task-`))
 })
@@ -400,4 +404,17 @@ test('the DSH recovery endpoint never resolves agents for unrelated sessions', a
   assert.deepEqual(lookups, [agent.session.id])
   assert.equal((await waitForTaskRecovery(recovery, agent)).length, 1)
   assert.ok(calls.every(command => command === 'tripo whoami --json --profile studio'))
+})
+
+test('folds a finished panel command into the asset projection', () => {
+  const modelPath = 'tripo-task-2121a32d-abc123/model.glb'
+  const previewPath = 'tripo-task-2121a32d-abc123/preview.png'
+  const line = `Ready.\ntripo-asset ${JSON.stringify({ ...request, status: 'success', modelPath, previewPath, operation: 'generate', prompt: 'A clay cat' })}`
+  let state = emptyTripoAssets()
+  state = foldTripoAssetEvent(state, { type: 'command/run', seq: 4, time: 4, data: { name: 'tripo', commandId: 'c1', args: 'ready' } })
+  state = foldTripoAssetEvent(state, { type: 'command/done', seq: 5, time: 5, data: { commandId: 'c1', kind: 'success', text: line } })
+  assert.equal(state.view, state.view)
+  assert.equal(readTripoAssetLine(line).prompt, 'A clay cat')
+  assert.deepEqual(state.assets, [{ ...request, status: 'success', modelPath, previewPath, operation: 'generate', prompt: 'A clay cat', seq: 5, time: 5 }])
+  assert.equal(foldTripoAssetEvent(state, { type: 'command/done', seq: 6, time: 6, data: { commandId: 'other', text: line } }), state)
 })

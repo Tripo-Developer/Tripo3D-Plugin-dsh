@@ -6,6 +6,27 @@
   segmentation `v1.0-20250506` (segment is `v2.0-20260430` only) and image models
   `chat_image_1` / `chat_image_1.5`; tripo-cli 0.11.5 rejects them. Rig `rig-v2.5`
   (`v2.5-20260210`) and mesh completion `v1.0-20250506` are unchanged.
+- The native estimate and batch estimate tools accept H3.5 (`tripo-v3.5`,
+  `v3.5-20261108`) next to `tripo-v3.1` and `tripo-p2`; P2 stays the default.
+  Quoting H3.5 needs tripo-cli 0.11.6, which adds the model and its list price.
+- The right sidebar works as a Tripo studio: generate from a prompt or from
+  one to four images, then texture, rig, animate, decimate, segment, or export
+  the selected model. Downloads keep `preview.png` and a non-GLB export path.
+  Panel submissions notify the model and, when the host exposes session
+  commands, are also recorded with `/tripo`. Finished downloads fold into a
+  `tripoAssets` session projection that the asset page reads.
+- The preview switches between textured, clay and normal display, studio or flat
+  lighting, a light background and auto-rotate, and saves the current view as a
+  snapshot beside the model with `/tripo snapshot`.
+- Drop or paste images into the generate form. Right-click an image or an image
+  file to generate a model from it, or a GLB/FBX from a Tripo task to open it in
+  the studio.
+- `/tripo` records show as cards in the conversation. Running tasks appear above
+  the input box and as a badge in the session list.
+- After a result, the model can offer one paid next step as a `tripo_next_step`
+  action card. A click prices the step and asks for the usual native approval
+  before anything is submitted.
+- `engines.dsh` is `>=0.2.2-rc.5 <0.4.0`, tested on 0.3.0-rc.1. The Tripo preset includes the present tool.
 
 ## 0.2.0
 

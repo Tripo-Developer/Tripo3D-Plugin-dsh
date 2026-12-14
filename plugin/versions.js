@@ -20,22 +20,30 @@ function ledgerPath(query) {
   return join(home, 'tripo-texture-versions-v1', `${key}.json`)
 }
 
-function publicReceipt({ taskId, region, profile, status, progress, modelPath, errorCode, seq }) {
+function publicReceipt({ taskId, region, profile, status, progress, modelPath, previewPath, exportPath, errorCode, seq, operation, prompt }) {
+  const text = typeof prompt === 'string' && prompt.length <= 1000 ? prompt : undefined
   return { taskId, region, ...(profile ? { profile } : {}), status,
     ...(progress !== undefined ? { progress } : {}), ...(modelPath ? { modelPath } : {}),
-    ...(errorCode ? { errorCode } : {}), ...(Number.isSafeInteger(seq) && seq >= 0 ? { seq } : {}) }
+    ...(previewPath ? { previewPath } : {}), ...(exportPath ? { exportPath } : {}),
+    ...(errorCode ? { errorCode } : {}), ...(Number.isSafeInteger(seq) && seq >= 0 ? { seq } : {}),
+    ...(typeof operation === 'string' ? { operation } : {}), ...(text ? { prompt: text } : {}) }
 }
 
 function validVersionOperation({ operation, bodyType, rigModel, preset }) {
   if (operation === 'rig') return rigBodyTypes.includes(bodyType) && preset === undefined && (rigModel === undefined || isRetargetRigModel(rigModel, bodyType))
   if (operation === 'retarget') return bodyType === undefined && rigModel === undefined && isRetargetPreset(preset)
+  if (operation === 'decimate' || operation === 'segment' || operation === 'convert') {
+    return bodyType === undefined && rigModel === undefined && preset === undefined
+  }
   return (operation === undefined || operation === 'texture') && bodyType === undefined && rigModel === undefined && preset === undefined
 }
 
-function publicOperation({ operation, bodyType, preset }) {
-  if (operation === 'rig') return { operation, bodyType }
+function publicOperation({ operation, bodyType, preset, spec, faceLimit, format, quality }) {
+  if (operation === 'rig') return { operation, bodyType, ...(spec ? { spec } : {}) }
   if (operation === 'retarget') return { operation, preset }
-  return {}
+  if (operation === 'decimate') return { operation, faceLimit }
+  if (operation === 'segment' || operation === 'convert') return { operation, ...(format ? { format } : {}) }
+  return quality && quality !== 'standard' ? { quality } : {}
 }
 
 function rigPermitsPreset(rig, preset) {
@@ -49,7 +57,7 @@ function validLedgerGroup(group) {
     const { receipt, quoteId, operation, preset, inputTaskId } = child ?? {}
     if (!parseTaskReceipt(receipt) || receipt.region !== group.source.region || receipt.profile !== group.source.profile
       || !validVersionOperation(child) || earlier.has(receipt.taskId.toLowerCase()) || (quoteId !== undefined && !isTaskId(quoteId))) return false
-    if (operation === 'rig' || operation === 'retarget') {
+    if (['rig', 'retarget', 'decimate', 'segment', 'convert'].includes(operation)) {
       if (!isTaskId(inputTaskId) || !earlier.has(inputTaskId.toLowerCase())) return false
       if (operation === 'retarget' && !rigPermitsPreset(earlier.get(inputTaskId.toLowerCase()), preset)) return false
     } else if (inputTaskId !== undefined) {
@@ -141,17 +149,29 @@ function historyReceipt(session, input) {
   return best
 }
 
-async function checkLocalPath(query, receipt) {
-  if (!receipt?.modelPath) return receipt
-  const { modelPath, ...withoutPath } = receipt
+async function localFile(root, relative) {
   try {
-    const root = await realpath(query.root)
-    const path = join(root, modelPath)
-    if ((await lstat(path)).isFile() && await realpath(path) === path) return receipt
+    const path = join(root, relative)
+    return (await lstat(path)).isFile() && await realpath(path) === path
   } catch {
-    // A removed, replaced or inaccessible file can be fetched again by its known task ID.
+    return false
   }
-  return withoutPath
+}
+
+async function checkLocalPath(query, receipt) {
+  if (!receipt?.modelPath && !receipt?.previewPath && !receipt?.exportPath) return receipt
+  let root
+  try {
+    root = await realpath(query.root)
+  } catch {
+    const { modelPath, previewPath, exportPath, ...withoutFiles } = receipt
+    return withoutFiles
+  }
+  const next = { ...receipt }
+  if (next.modelPath && !await localFile(root, next.modelPath)) delete next.modelPath
+  if (next.previewPath && !await localFile(root, next.previewPath)) delete next.previewPath
+  if (next.exportPath && !await localFile(root, next.exportPath)) delete next.exportPath
+  return next
 }
 
 async function findSource(query, input, groups, exact = false) {
@@ -184,6 +204,11 @@ async function findSource(query, input, groups, exact = false) {
   return receipt ? { ...receipt, ...(stored ? { accountFingerprint: stored.accountFingerprint } : {}) } : undefined
 }
 
+export async function confirmWorkspaceReceipt(query, receipt) {
+  const checked = await checkLocalPath(query, { ...receipt, status: 'success' })
+  return parseTaskReceipt(checked) && (checked.modelPath || checked.exportPath) ? checked : undefined
+}
+
 export async function findTextureSource(query, input, { exact = false } = {}) {
   validateTextureSelection(input)
   const groups = await readLedger(ledgerPath(query))
@@ -194,7 +219,7 @@ export async function recordTextureVersion(query, details, account) {
   const { sourceTaskId, taskId, region, profile, sourceSeq, quoteId, operation, rigModel, preset, inputTaskId } = details
   const selection = { sourceTaskId, region, profile, sourceSeq }
   validateTextureSelection(selection)
-  const exact = operation === 'rig' || operation === 'retarget'
+  const exact = operation === 'rig' || operation === 'retarget' || operation === 'decimate' || operation === 'segment' || operation === 'convert'
   const accountFingerprint = tripoAccountFingerprint(account?.marker, account?.base)
   if (!accountFingerprint || account.profile !== profile || !isTaskId(taskId) || taskId.toLowerCase() === sourceTaskId.toLowerCase()
     || (quoteId !== undefined && !isTaskId(quoteId)) || !validVersionOperation(details)
@@ -263,10 +288,10 @@ async function identifyAccount(ctx, query, source) {
 
 async function refreshReceipt(ctx, query, exec, receipt, accountFingerprint) {
   const local = await checkLocalPath(query, receipt)
-  if (local.modelPath || ['failed', 'cancelled', 'banned', 'expired'].includes(local.status)) return local
+  if ((local.modelPath || local.exportPath) || ['failed', 'cancelled', 'banned', 'expired'].includes(local.status)) return local
   const outcome = await inspectTask(ctx, { ...local, download: true }, exec, accountFingerprint)
   if (local.status === 'success' && outcome.status === 'unknown') return { ...local, errorCode: outcome.errorCode }
-  return publicReceipt({ ...outcome, ...(local.seq !== undefined ? { seq: local.seq } : {}) })
+  return publicReceipt({ ...outcome, operation: local.operation, prompt: local.prompt, ...(local.seq !== undefined ? { seq: local.seq } : {}) })
 }
 
 export async function readTextureVersions(ctx, exec, input, { refresh = false } = {}) {
@@ -305,5 +330,12 @@ export async function readTextureVersions(ctx, exec, input, { refresh = false } 
   })
   const groups = await readLedger(path)
   const group = selectGroup(groups, input)
-  return publicVersions(query, await findSource(query, input, groups), group?.children)
+  const listed = await publicVersions(query, await findSource(query, input, groups), group?.children)
+  if (input.sourceTaskId) return listed
+  const models = []
+  for (const item of groups) {
+    const source = await checkLocalPath(query, publicReceipt(item.source))
+    if (parseTaskReceipt(source)) models.push(source)
+  }
+  return models.length ? { ...listed, models } : listed
 }
