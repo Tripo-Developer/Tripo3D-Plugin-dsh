@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Button, Checkbox, Input } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useEffect, useRef, useState } from 'react'
+import { Button, Checkbox, IconUploadOutlineRegular, Input, Modal } from '@deepseek-ai/dsh-client-ui-primitives'
 import { convertFormats, generationModels, retargetPresets, rigBodyTypes, rigSpecs, textureQualities } from '../plugin/workspace.js'
+import { MenuSelect } from './select.jsx'
 
 export function motionLabel(preset, t) {
   return t(`motion_${preset.split(':').at(-1)}`)
@@ -9,27 +10,16 @@ export function motionLabel(preset, t) {
 function NoChatHistory() { return null }
 
 export function FullscreenApproval({ sessionId, questionIds, useSessionStatus, renderFactorySlot, t }) {
-  const dialog = useRef(null)
   const pending = useSessionStatus(state => state.get(sessionId)?.pendingInteraction)
   const matches = pending?.kind === 'question' && pending.sessionId === sessionId
     && pending.questions?.length === 1 && questionIds.includes(pending.questions[0].id)
-  useLayoutEffect(() => {
-    if (!matches) return
-    const node = dialog.current
-    node.showModal()
-    return () => node.close()
-  }, [matches, pending?.key])
 
   if (!matches) return null
-  return <dialog ref={dialog} className="tripo-dsh-approval" aria-label={t('textureReview')} tabIndex={-1}
-    onCancel={event => {
-      event.preventDefault()
-      // DSH owns the request. Keep its controls available if its answer channel is still opening.
-      void pending.dismiss().catch(() => dialog.current?.focus())
-    }}>
+  // DSH owns the request. Keep its controls available if its answer channel is still opening.
+  return <Modal open headless title={t('textureReview')} className="tripo-dsh-approval" onClose={() => void pending.dismiss().catch(() => {})}>
     {renderFactorySlot('conversation.content', { variant: 'embedded', phase: 'active', hero: false },
       { slots: { views: NoChatHistory } })}
-  </dialog>
+  </Modal>
 }
 
 export async function encodeImage(file) {
@@ -82,6 +72,7 @@ export function ModelOperationForm({ api, submitQuote, commands, sessionId, sour
   const [notice, setNotice] = useState(null)
   const [submittedId, setSubmittedId] = useState('')
   const request = useRef(null)
+  const fileInput = useRef(null)
   useEffect(() => () => request.current?.abort(), [])
   useEffect(() => {
     if (!quote) return
@@ -222,43 +213,40 @@ export function ModelOperationForm({ api, submitQuote, commands, sessionId, sour
         <textarea value={value} maxLength={1000} rows={3} disabled={Boolean(busy) || files.length > 0} onChange={event => { setValue(event.target.value); resetQuote() }} />
       </label>
       <label>{t('generateModel')}
-        <select value={model} disabled={Boolean(busy)} onChange={event => { setModel(event.target.value); resetQuote() }}>
-          {generationModels.map(item => <option key={item} value={item}>{item}</option>)}
-        </select>
+        <MenuSelect label={t('generateModel')} size="md" className="tripo-dsh-wide" value={model} disabled={Boolean(busy)}
+          options={generationModels.map(item => ({ id: item, label: item }))} onChange={next => { setModel(next); resetQuote() }} />
       </label>
       <Checkbox checked={textured} disabled={Boolean(busy)} label={t('generateTexture')} onChange={next => { setTextured(next); resetQuote() }} />
       <label>{t('imageFiles')}
-        <input type="file" accept="image/png,image/jpeg,image/webp" multiple disabled={Boolean(busy) || !commands}
+        <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden disabled={Boolean(busy) || !commands}
           onChange={event => { addImages(event.target.files); event.target.value = '' }} />
+        <Button variant="outline" size="sm" icon={<IconUploadOutlineRegular />} disabled={Boolean(busy) || !commands}
+          onClick={() => fileInput.current?.click()}>{t('chooseImages')}</Button>
       </label>
       <ImageList files={files} t={t} onClear={() => { setFiles([]); resetQuote() }} />
       {commands ? <p>{t('imageDropHint')}</p> : <p>{t('imageNeedsChat')}</p>}
     </> : rig || motion ? <label>{t(rig ? 'rigBodyType' : 'motionPreset')}
-      <select value={value} disabled={Boolean(busy)} onChange={event => { setValue(event.target.value); resetQuote() }}>
-        <option value="" disabled>{t(rig ? 'rigChooseBodyType' : 'motionChoose')}</option>
-        {rig ? rigBodyTypes.map(type => <option key={type} value={type}>{t(`rigBody_${type}`)}</option>)
-          : retargetPresets[source.bodyType].map(preset => <option key={preset} value={preset}>{motionLabel(preset, t)}</option>)}
-      </select>
-      {rig && value === 'biped' && <select value={spec} disabled={Boolean(busy)} aria-label={t('rigSpec')} onChange={event => { setSpec(event.target.value); resetQuote() }}>
-        <option value="">{t('rigSpecDefault')}</option>
-        {rigSpecs.map(item => <option key={item} value={item}>{item}</option>)}
-      </select>}
+      <MenuSelect label={t(rig ? 'rigBodyType' : 'motionPreset')} size="md" className="tripo-dsh-wide" value={value} disabled={Boolean(busy)}
+        placeholder={t(rig ? 'rigChooseBodyType' : 'motionChoose')} onChange={next => { setValue(next); resetQuote() }}
+        options={rig ? rigBodyTypes.map(type => ({ id: type, label: t(`rigBody_${type}`) }))
+          : retargetPresets[source.bodyType].map(preset => ({ id: preset, label: motionLabel(preset, t) }))} />
+      {rig && value === 'biped' && <MenuSelect label={t('rigSpec')} size="md" className="tripo-dsh-wide" value={spec} disabled={Boolean(busy)}
+        options={[{ id: '', label: t('rigSpecDefault') }, ...rigSpecs.map(item => ({ id: item, label: item }))]}
+        onChange={next => { setSpec(next); resetQuote() }} />}
     </label> : operation === 'texture' ? <>
       <h3>{t('retexture')}</h3>
       <label>{t('textureMaterial')}
         <textarea value={value} maxLength={1000} rows={3} disabled={Boolean(busy)} onChange={event => { setValue(event.target.value); resetQuote() }} />
       </label>
       <label>{t('textureQuality')}
-        <select value={quality} disabled={Boolean(busy)} onChange={event => { setQuality(event.target.value); resetQuote() }}>
-          {textureQualities.map(item => <option key={item} value={item}>{t(`quality_${item}`)}</option>)}
-        </select>
+        <MenuSelect label={t('textureQuality')} size="md" className="tripo-dsh-wide" value={quality} disabled={Boolean(busy)}
+          options={textureQualities.map(item => ({ id: item, label: t(`quality_${item}`) }))} onChange={next => { setQuality(next); resetQuote() }} />
       </label>
     </> : operation === 'decimate' ? <label>{t('faceLimit')}
       <Input value={faceLimit} inputMode="numeric" disabled={Boolean(busy)} onChange={event => { setFaceLimit(event.target.value); resetQuote() }} />
     </label> : operation === 'convert' ? <label>{t('exportFormat')}
-      <select value={format} disabled={Boolean(busy)} onChange={event => { setFormat(event.target.value); resetQuote() }}>
-        {convertFormats.map(item => <option key={item} value={item}>{item}</option>)}
-      </select>
+      <MenuSelect label={t('exportFormat')} size="md" className="tripo-dsh-wide" value={format} disabled={Boolean(busy)}
+        options={convertFormats.map(item => ({ id: item, label: item }))} onChange={next => { setFormat(next); resetQuote() }} />
     </label> : <h3>{t('stage_segment')}</h3>}
     {quote && <p className="tripo-dsh-price" role="status">
       <strong>{t('textureCost', { credits: quote.estimatedCredits })}</strong>

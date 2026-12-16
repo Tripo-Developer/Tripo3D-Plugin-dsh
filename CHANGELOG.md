@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.3
+
+- The asset page asks DSH to read the six newest conversations, or the chosen
+  source conversation, again when their saved asset index is missing, so results
+  from conversations saved before 0.2.1 appear.
+- Asset cards show the prompt, or the operation and a short task ID, with the
+  source conversation and date; the full task ID is the tooltip. A prompt from
+  `tripo_estimate` or `tripo_batch_estimate` now stays with the task that
+  downloads its model.
+- A card whose files are no longer in the conversation workspace says so instead
+  of showing an empty preview.
+- The right workspace records a download with `/tripo ready` only after DSH has
+  checked its files, and only when the asset index lacks those paths or labels.
+  The conversation no longer shows these records.
+- The asset page has more spacing and cards with a fixed preview ratio and
+  truncated text. The source picker shows how many models each conversation
+  holds and leaves out conversations whose asset index has none.
+- Buttons, dropdowns, checkboxes, the reference image chooser, and the
+  fullscreen approval use DSH's own components, so they follow its light and dark
+  themes. Clicking outside the fullscreen approval now dismisses it, as Escape
+  already did.
+
 ## 0.2.2
 
 - The `tripo_next_step` action card has a header with the step and its status,

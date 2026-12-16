@@ -28,6 +28,8 @@ export const textureQualities = Object.freeze(['standard', 'detailed', 'extreme'
 export const rigSpecs = Object.freeze(['tripo', 'mixamo', 'actorcore', 'unity', 'unreal', 'vrm'])
 export const convertFormats = Object.freeze(['GLTF', 'USDZ', 'FBX', 'OBJ', 'STL', '3MF'])
 const assetTools = new Set([taskToolName, submitToolName, batchToolName, batchSubmitToolName])
+const labelTools = new Set([estimateToolName, 'tripo_batch_estimate'])
+const maxLabels = 64
 
 export function isTaskModelPath(path, taskId) {
   return typeof path === 'string' && path.trim() === path && path.startsWith(`tripo-task-${taskId.slice(0, 8).toLowerCase()}-`)
@@ -291,17 +293,56 @@ export function readBatchReceipts(content) {
 
 export function emptyTripoAssets() {
   const assets = []
-  return { calls: {}, commands: {}, assets, view: { assets } }
+  return { calls: {}, commands: {}, labels: {}, assets, view: { assets } }
+}
+
+function readJson(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
+function assetLabel(value) {
+  const label = {}
+  if (typeof value?.operation === 'string') label.operation = value.operation
+  if (typeof value?.prompt === 'string' && value.prompt.trim()) label.prompt = value.prompt.trim()
+  return Object.keys(label).length ? label : undefined
+}
+
+function withoutLabel(labels, key) {
+  return Object.fromEntries(Object.entries(labels).filter(([name]) => name !== key))
+}
+
+// Labels wait under a quote or batch item, then under the submit call, until the task's download arrives.
+function addLabels(state, entries) {
+  const added = entries.filter(([, label]) => label)
+  if (!added.length) return state
+  return { ...state, labels: Object.fromEntries(Object.entries({ ...state.labels, ...Object.fromEntries(added) }).slice(-maxLabels)) }
+}
+
+function moveLabel(state, from, to) {
+  const label = typeof from === 'string' && Object.hasOwn(state.labels, from) ? state.labels[from] : undefined
+  return label ? addLabels({ ...state, labels: withoutLabel(state.labels, from) }, [[to, label]]) : state
+}
+
+function estimateLabels(result) {
+  if (isTaskId(result?.quoteId)) return [[result.quoteId, assetLabel(result)]]
+  if (!isTaskId(result?.batchId) || !Array.isArray(result.items)) return []
+  return result.items.map((item, index) => [`${result.batchId}/${index + 1}`, assetLabel({ operation: 'generate', prompt: item?.prompt })])
 }
 
 function addAsset(state, asset) {
-  const index = state.assets.findIndex(item => taskRecoveryKey(item) === taskRecoveryKey(asset))
+  const key = taskRecoveryKey(asset)
+  const index = state.assets.findIndex(item => taskRecoveryKey(item) === key)
   const previous = index === -1 ? undefined : state.assets[index]
   const merged = previous ? latestTaskReceipt(previous, asset) : asset
-  const nextAsset = { ...merged, time: asset.time ?? previous?.time, seq: asset.seq ?? merged.seq }
-  if (previous && JSON.stringify(previous) === JSON.stringify(nextAsset)) return state
-  const assets = previous ? state.assets.map((item, itemIndex) => itemIndex === index ? nextAsset : item) : [...state.assets, nextAsset]
-  return { ...state, assets, view: { assets } }
+  const nextAsset = { ...state.labels[key], ...assetLabel(previous), ...merged, time: asset.time ?? previous?.time, seq: asset.seq ?? merged.seq }
+  const next = state.labels[key] ? { ...state, labels: withoutLabel(state.labels, key) } : state
+  if (previous && JSON.stringify(previous) === JSON.stringify(nextAsset)) return next
+  const assets = previous ? next.assets.map((item, itemIndex) => itemIndex === index ? nextAsset : item) : [...next.assets, nextAsset]
+  return { ...next, assets, view: { assets } }
 }
 
 export function readTripoAssetLine(text) {
@@ -322,17 +363,28 @@ export function foldTripoAssetEvent(state, event) {
   if (!event || typeof event.type !== 'string') return state
   if (event.type === 'tool/call') {
     const id = event.data?.callId
-    if (id === undefined || state.calls[id] === event.data.name) return state
-    return { ...state, calls: { ...state.calls, [id]: event.data.name } }
+    if (id === undefined) return state
+    const next = state.calls[id] === event.data.name ? state : { ...state, calls: { ...state.calls, [id]: event.data.name } }
+    return event.data.name === submitToolName ? moveLabel(next, readJson(event.data.arguments)?.quoteId, id) : next
   }
   if (event.type === 'tool/result') {
     const message = event.data?.message
     if (!message || message.isError) return state
-    const name = state.calls[message.source?.callId ?? message.toolCallId]
+    const callId = message.source?.callId ?? message.toolCallId
+    const name = state.calls[callId]
+    if (labelTools.has(name)) return addLabels(state, estimateLabels(readJson(message.content?.find(entry => entry.type === 'text')?.text)))
     if (!assetTools.has(name)) return state
     const receipts = name === batchToolName || name === batchSubmitToolName ? readBatchReceipts(message.content) : [readTaskReceipt(message.content)]
+    let labeled = state
+    if (name === submitToolName && receipts[0]) labeled = moveLabel(labeled, callId, taskRecoveryKey(receipts[0]))
+    if (name === batchSubmitToolName) {
+      const result = readJson(message.content?.find(entry => entry.type === 'text')?.text)
+      for (const task of Array.isArray(result?.tasks) ? result.tasks : []) {
+        if (parseTaskReceipt(task)) labeled = moveLabel(labeled, `${result.batchId}/${task.index}`, taskRecoveryKey(task))
+      }
+    }
     return receipts.reduce((next, receipt) => receipt?.modelPath || receipt?.exportPath
-      ? addAsset(next, { ...receipt, seq: event.seq, time: event.time }) : next, state)
+      ? addAsset(next, { ...receipt, seq: event.seq, time: event.time }) : next, labeled)
   }
   if (event.type === 'command/run' && event.data?.name === 'tripo' && event.data.commandId !== undefined) {
     if (state.commands[event.data.commandId]) return state
@@ -357,13 +409,20 @@ export function parseTripoAssetState(value) {
   })
   const calls = {}
   if (value.calls && typeof value.calls === 'object' && !Array.isArray(value.calls)) {
-    for (const [key, name] of Object.entries(value.calls)) if (typeof name === 'string' && assetTools.has(name)) calls[key] = name
+    for (const [key, name] of Object.entries(value.calls)) if (typeof name === 'string' && (assetTools.has(name) || labelTools.has(name))) calls[key] = name
   }
   const commands = {}
   if (value.commands && typeof value.commands === 'object' && !Array.isArray(value.commands)) {
     for (const [key, seen] of Object.entries(value.commands)) if (seen === true) commands[key] = true
   }
-  return { calls, commands, assets, view: { assets } }
+  const labels = {}
+  if (value.labels && typeof value.labels === 'object' && !Array.isArray(value.labels)) {
+    for (const [key, item] of Object.entries(value.labels).slice(-maxLabels)) {
+      const label = assetLabel(item)
+      if (label) labels[key] = label
+    }
+  }
+  return { calls, commands, labels, assets, view: { assets } }
 }
 
 export function registerAssetProjection(ctx) {

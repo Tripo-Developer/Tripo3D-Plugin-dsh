@@ -6,7 +6,7 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { recordSubmittedTask, registerTaskRecovery, registerTaskRecoveryRemote } from '../plugin/resume.js'
 import { registerTaskTool } from '../plugin/task.js'
-import { foldTripoAssetEvent, latestTaskReceipt, readAssetHistory, readTaskReceipt, readTripoAssetLine, readWorkspaceModel, workspaceGlbPath, emptyTripoAssets } from '../plugin/workspace.js'
+import { foldTripoAssetEvent, latestTaskReceipt, parseTripoAssetState, readAssetHistory, readTaskReceipt, readTripoAssetLine, readWorkspaceModel, workspaceGlbPath, emptyTripoAssets } from '../plugin/workspace.js'
 
 const taskId = '2121a32d-4b39-45c2-b54a-591bca03d317'
 const otherTaskId = '08ffa228-6636-4c15-ada2-1b814a150bf5'
@@ -417,4 +417,64 @@ test('folds a finished panel command into the asset projection', () => {
   assert.equal(readTripoAssetLine(line).prompt, 'A clay cat')
   assert.deepEqual(state.assets, [{ ...request, status: 'success', modelPath, previewPath, operation: 'generate', prompt: 'A clay cat', seq: 5, time: 5 }])
   assert.equal(foldTripoAssetEvent(state, { type: 'command/done', seq: 6, time: 6, data: { commandId: 'other', text: line } }), state)
+})
+
+const quoteId = '5d2f1c3e-7a4b-4c1d-9e8f-0a1b2c3d4e5f'
+const batchId = '6e3f2d4c-8b5a-4d2e-8f9a-1b2c3d4e5f60'
+
+function assetEvents() {
+  let seq = 0
+  return {
+    call: (name, callId, args) => ({ seq: ++seq, time: seq, type: 'tool/call', data: { name, callId, arguments: JSON.stringify(args) } }),
+    result: (callId, value) => ({ seq: ++seq, time: seq, type: 'tool/result', data: {
+      message: { toolCallId: callId, content: [{ type: 'text', text: JSON.stringify(value) }] },
+    } }),
+  }
+}
+
+test('labels downloaded tasks with the prompt from their single or batch estimate', () => {
+  const { call, result } = assetEvents()
+  const records = [
+    call('tripo_estimate', 'e1', { operation: 'generate', region: 'cn', prompt: 'A clay cat' }),
+    result('e1', { quoteId, operation: 'generate', region: 'cn', profile: 'studio', prompt: ' A clay cat ', estimatedCredits: 10 }),
+    call('tripo_submit', 's1', { quoteId }),
+    result('s1', { ...request, status: 'queued' }),
+    call('tripo_batch_estimate', 'e2', { prompts: ['A crate', 'An arch'], region: 'cn', profile: 'studio' }),
+    result('e2', { batchId, region: 'cn', profile: 'studio', items: [{ prompt: 'A crate' }, { prompt: 'An arch' }] }),
+    call('tripo_batch_submit', 's2', { batchId }),
+    result('s2', { batchId, status: 'partial', tasks: [{ index: 1, region: 'cn', status: 'notSubmitted' }, { ...request, index: 2, taskId: otherTaskId, status: 'queued' }] }),
+    call('tripo_task', 't1', request),
+    result('t1', { ...request, status: 'success', modelPath: 'tripo-task-2121a32d-abc123/model.glb' }),
+    call('tripo_batch', 't2', {}),
+    result('t2', { tasks: [{ ...request, taskId: otherTaskId, status: 'success', modelPath: 'tripo-task-08ffa228-def456/model.glb' }] }),
+    call('tripo_task', 't3', request),
+    result('t3', { ...request, status: 'success', modelPath: 'tripo-task-2121a32d-xyz789/model.glb' }),
+  ]
+  const assets = readAssetHistory(records.map(event => ({ event })))
+  assert.deepEqual(assets.map(asset => [asset.taskId, asset.operation, asset.prompt, asset.modelPath]), [
+    [taskId, 'generate', 'A clay cat', 'tripo-task-2121a32d-xyz789/model.glb'],
+    [otherTaskId, 'generate', 'An arch', 'tripo-task-08ffa228-def456/model.glb'],
+  ])
+})
+
+test('restores pending prompt labels and reads asset rows saved without them', () => {
+  const { call, result } = assetEvents()
+  const fold = (state, events) => events.reduce(foldTripoAssetEvent, state)
+  const quoted = fold(emptyTripoAssets(), [
+    call('tripo_estimate', 'e1', { operation: 'generate', region: 'cn', prompt: 'A clay cat' }),
+    result('e1', { quoteId, operation: 'generate', region: 'cn', prompt: 'A clay cat', estimatedCredits: 10 }),
+    call('tripo_submit', 's1', { quoteId }),
+  ])
+  const restored = parseTripoAssetState(JSON.parse(JSON.stringify(quoted)))
+  assert.deepEqual(restored.labels, { s1: { operation: 'generate', prompt: 'A clay cat' } })
+  const done = fold(restored, [
+    result('s1', { ...request, status: 'queued' }),
+    call('tripo_task', 't1', request),
+    result('t1', { ...request, status: 'success', modelPath: 'tripo-task-2121a32d-abc123/model.glb' }),
+  ])
+  assert.equal(done.assets[0].prompt, 'A clay cat')
+  assert.deepEqual(done.labels, {})
+  const { labels, ...legacy } = done
+  assert.deepEqual(parseTripoAssetState(JSON.parse(JSON.stringify(legacy))).labels, {})
+  assert.deepEqual(parseTripoAssetState(JSON.parse(JSON.stringify(legacy))).assets, done.assets)
 })

@@ -60,7 +60,7 @@ Only `plugin/` is published; its `files` allowlist keeps everything else out of 
 
 ## Install and verify
 
-Version **0.2.2** requires DSH `>=0.2.2-rc.5 <0.4.0`. The latest `tripo-cli` is required: run `tripo --version` and
+Version **0.2.3** requires DSH `>=0.2.2-rc.5 <0.4.0`. The latest `tripo-cli` is required: run `tripo --version` and
 compare it with `npm view tripo-cli version`; if it is missing or older, stop and,
 with the user's consent, install `npm install -g tripo-cli@latest`, then check the
 version again.
@@ -72,17 +72,17 @@ P2 is the P-series default and costs more credits than H/P1, P1 is used only whe
 the user names it or picks it as the lower cost option, fees may be **not estimated**,
 and a plan is not a server-enforced authorization gate.
 
-In the desktop app, open **Plugins → Add plugin**, enter `@vastai/tripo-dsh@0.2.2`,
+In the desktop app, open **Plugins → Add plugin**, enter `@vastai/tripo-dsh@0.2.3`,
 choose **Install**, then **Enable now**. The equivalent Desktop profile command is:
 
 ```bash
-dsh plugin --profile desktop add @vastai/tripo-dsh@0.2.2
+dsh plugin --profile desktop add @vastai/tripo-dsh@0.2.3
 ```
 
 For the Web profile:
 
 ```bash
-dsh plugin --profile web add @vastai/tripo-dsh@0.2.2
+dsh plugin --profile web add @vastai/tripo-dsh@0.2.3
 
 # From GitHub for the bundled skills (the workspace client requires a built package)
 dsh plugin --profile web add "github:Tripo-Developer/Tripo3D-Plugin-dsh#path:/plugin"
@@ -166,8 +166,12 @@ window, **Check task** uses the original ID. A model download is a separate acti
 ### Asset library, creator, and batch tools
 
 **My Tripo assets** in the left sidebar reads downloaded GLB receipts from saved DSH
-conversations. Recent projects checks the six newest conversations. Pick a source
-conversation to browse its older results. Opening an asset switches to its source
+conversations. Recent projects lists the results of every conversation with a saved
+asset index, and asks DSH to read the six newest conversations again when theirs is
+missing. Pick a source conversation to browse only its results; the picker shows how
+many models each conversation holds and leaves out conversations without any. A card
+shows the prompt, or the operation and a short task ID, and says so when its files are
+no longer in the conversation workspace. Opening an asset switches to its source
 conversation and selects its exact task in the right workspace. Clicking a `.glb` in the
 native DSH file tree or an artifact opens the same viewer in the document tab. File
 preview uses DSH's session file permissions and supports up to 128 MiB.
@@ -248,11 +252,11 @@ publish within two days, so push the first tag right after binding.
 
 For scoped releases, commit the version in `plugin/package.json` and push a matching
 `tripo-dsh-v<version>` tag on the verified release commit. The older `v0.2.0` tag
-belongs to the unscoped `tripo-dsh` package. For `@vastai/tripo-dsh@0.2.2` use:
+belongs to the unscoped `tripo-dsh` package. For `@vastai/tripo-dsh@0.2.3` use:
 
 ```bash
-git tag tripo-dsh-v0.2.2
-git push origin tripo-dsh-v0.2.2
+git tag tripo-dsh-v0.2.3
+git push origin tripo-dsh-v0.2.3
 ```
 
 [`publish.yml`](.github/workflows/publish.yml) validates the plugin, checks that the tag matches

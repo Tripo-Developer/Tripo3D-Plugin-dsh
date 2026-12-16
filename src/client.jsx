@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
-import { Button, PathLabel, Pill, SegmentedControl, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Checkbox, PathLabel, Pill, SegmentedControl, StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
 import en from '../plugin/locale/en.json'
 import zh from '../plugin/locale/zh.json'
 import { batchSubmitToolName, batchToolName, demoToolName, parseTaskReceipt, readBatchReceipts, readDemoTaskIds, isDemoTaskId, taskRecoveryEndpoint, taskRecoveryKey, taskToolName, submitToolName, readTaskReceipt, latestTaskReceipt, readWorkspaceModel, workspaceGlbPath, workspaceApprovalId, textureEndpoints, textureRemotePackage, retargetPresets, nextStepAction } from '../plugin/workspace.js'
@@ -9,6 +9,7 @@ import { createGlbViewer } from './viewer.js'
 import { registerAssetLibrary } from './assets.jsx'
 import { registerCreatorClient } from './creator.jsx'
 import { encodeImage, FullscreenApproval, ModelOperationForm, motionLabel, useTextureVersions } from './retexture.jsx'
+import { MenuSelect } from './select.jsx'
 
 const tabId = '@vastai/tripo-dsh/workspace'
 const tabKind = 'tripo-workspace'
@@ -245,41 +246,29 @@ function ModelPreview({ bytes, t, comparisonView, onSnapshot }) {
       {!playMode && ready && result.clips.length > 0 && <div className="tripo-dsh-controls tripo-dsh-animation">
         <label>
           {t('animationClip')}
-          <select value={clipIndex} onChange={(event) => {
-            const index = Number(event.target.value)
+          <MenuSelect label={t('animationClip')} variant="toolbar" value={String(clipIndex)} onChange={(id) => {
+            const index = Number(id)
             viewer.current?.selectClip(index)
             setClipIndex(index)
-          }}>
-            {result.clips.map((clip, index) => <option key={index} value={index}>
-              {clip.name || t('unnamedClip', { number: index + 1 })}
-            </option>)}
-          </select>
+          }} options={result.clips.map((clip, index) => ({ id: String(index), label: clip.name || t('unnamedClip', { number: index + 1 }) }))} />
         </label>
         <Button variant="toolbar" size="sm" onClick={() => viewer.current?.setPlaying(!playing)}>{t(playing ? 'pause' : 'play')}</Button>
-        <label>
-          <input type="checkbox" checked={loop} onChange={(event) => {
-            const enabled = event.target.checked
-            viewer.current?.setLoop(enabled)
-            setLoop(enabled)
-          }} />
-          {t('loop')}
-        </label>
+        <Checkbox checked={loop} label={t('loop')} onChange={(enabled) => {
+          viewer.current?.setLoop(enabled)
+          setLoop(enabled)
+        }} />
       </div>}
       {snapshot && <p role="status">{t(snapshot.key, { path: snapshot.path })}</p>}
       <div className="tripo-dsh-controls tripo-dsh-toolbar">
         {!playMode && <>
-          <select aria-label={t('displayMode')} value={displayMode} disabled={!ready} onChange={(event) => {
-            viewer.current?.setDisplayMode(event.target.value)
-            setDisplayMode(event.target.value)
-          }}>
-            {['textured', 'clay', 'normal'].map(mode => <option key={mode} value={mode}>{t(`display_${mode}`)}</option>)}
-          </select>
-          <select aria-label={t('lighting')} value={lighting} disabled={!ready} onChange={(event) => {
-            viewer.current?.setLighting(event.target.value)
-            setLighting(event.target.value)
-          }}>
-            {['studio', 'flat'].map(mode => <option key={mode} value={mode}>{t(`lighting_${mode}`)}</option>)}
-          </select>
+          <MenuSelect label={t('displayMode')} variant="toolbar" value={displayMode} disabled={!ready} onChange={(mode) => {
+            viewer.current?.setDisplayMode(mode)
+            setDisplayMode(mode)
+          }} options={['textured', 'clay', 'normal'].map(mode => ({ id: mode, label: t(`display_${mode}`) }))} />
+          <MenuSelect label={t('lighting')} variant="toolbar" value={lighting} disabled={!ready} onChange={(mode) => {
+            viewer.current?.setLighting(mode)
+            setLighting(mode)
+          }} options={['studio', 'flat'].map(mode => ({ id: mode, label: t(`lighting_${mode}`) }))} />
           <Button variant="toolbar" size="sm" aria-pressed={wireframe} disabled={!ready} onClick={() => {
             viewer.current?.setWireframe(!wireframe)
             setWireframe(!wireframe)
@@ -494,9 +483,10 @@ function AssetWorkspace({ task, sessionId, tab, paneId, sidebarRight, textureApi
     { id: 'convert', enabled: active.status === 'success' && Boolean(active.modelPath) },
   ]
   const currentStage = stages.find(item => item.id === stage && item.enabled) ?? stages.find(item => item.enabled)
+  // Only host-checked versions are recorded; the task store may still hold a stale download path.
   useEffect(() => {
-    if (active.modelPath || active.exportPath) onReady?.(active)
-  }, [active.modelPath, active.exportPath, active.taskId, active.previewPath, onReady])
+    if (group.source && (active.modelPath || active.exportPath)) onReady?.(active)
+  }, [group.source, active.modelPath, active.exportPath, active.taskId, active.previewPath, onReady])
   const compare = active.operation !== 'rig' && active.operation !== 'retarget'
   const openFile = (path, options) => {
     try {
@@ -583,6 +573,7 @@ function commandRecord(text, prefix) {
 }
 
 function CommandCard({ node, readFile, openTask, openFile, t }) {
+  if (/^\s*ready\s/.test(node.args ?? '')) return <span hidden data-tripo-dsh-ready="" />
   const text = node.outcome?.text
   const asset = parseTaskReceipt(commandRecord(text, 'tripo-asset '))
   const snapshot = commandRecord(text, 'tripo-snapshot ')
@@ -659,10 +650,11 @@ function commandValue(reply) {
   }
 }
 
-function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot, inputActions, useInput, readFile, textureApi, commands, sidebarRight, t }) {
+const publishedAssets = new Set()
+
+function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot, inputActions, useInput, readFile, textureApi, commands, sidebarRight, recordedAssets, t }) {
   const { tab, sidebar, panel: pane } = useTabInfo()
   const [questionIds, setQuestionIds] = useState([])
-  const published = useRef(new Set())
   async function submitQuote(quoteId, signal) {
     const questionId = workspaceApprovalId(quoteId)
     setQuestionIds(ids => [...ids, questionId])
@@ -677,14 +669,15 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
   }
   function onReady(receipt) {
     if (!commands || (!receipt.modelPath && !receipt.exportPath)) return
-    const key = `${taskRecoveryKey(receipt)}:${receipt.modelPath ?? ''}:${receipt.exportPath ?? ''}`
-    if (published.current.has(key)) return
-    published.current.add(key)
-    const payload = { taskId: receipt.taskId, region: receipt.region, ...(receipt.profile ? { profile: receipt.profile } : {}),
-      ...(receipt.modelPath ? { modelPath: receipt.modelPath } : {}), ...(receipt.previewPath ? { previewPath: receipt.previewPath } : {}),
-      ...(receipt.exportPath ? { exportPath: receipt.exportPath } : {}), ...(receipt.operation ? { operation: receipt.operation } : {}),
-      ...(receipt.prompt ? { prompt: receipt.prompt } : {}) }
-    commands.execute(sessionId, `/tripo ready ${JSON.stringify(payload)}`, []).catch(() => published.current.delete(key))
+    const fields = ['modelPath', 'previewPath', 'exportPath', 'operation', 'prompt'].filter(field => receipt[field])
+    const recorded = recordedAssets?.(sessionId)?.find(asset => taskRecoveryKey(asset) === taskRecoveryKey(receipt))
+    if (recorded && fields.every(field => recorded[field] === receipt[field])) return
+    const entries = fields.map(field => [field, receipt[field]])
+    const key = JSON.stringify([sessionId, taskRecoveryKey(receipt), entries])
+    if (publishedAssets.has(key)) return
+    publishedAssets.add(key)
+    const payload = { taskId: receipt.taskId, region: receipt.region, ...(receipt.profile ? { profile: receipt.profile } : {}), ...Object.fromEntries(entries) }
+    commands.execute(sessionId, `/tripo ready ${JSON.stringify(payload)}`, []).catch(() => publishedAssets.delete(key))
   }
   const { ids, selected, tasks } = useSyncExternalStore(subscribe, () => workspaceFor(sessionId))
   const incoming = useSyncExternalStore(subscribeViewers, () => imageRequests.get(sessionId))
@@ -751,7 +744,7 @@ function ResultCard({ phase, block, sessionId, openTask, t }) {
     <strong>{t('demoResults')}</strong>
     {ids.map((id) => <div className="tripo-dsh-task" key={id}>
       <span>{t(id)} <small>{id}</small></span>
-      <button type="button" aria-label={`${t('view')} · ${t(id)}`} onClick={() => openTask(ids, id)}>{t('view')}</button>
+      <Button variant="outline" size="sm" aria-label={`${t('view')} · ${t(id)}`} onClick={() => openTask(ids, id)}>{t('view')}</Button>
     </div>)}
   </section>
 }
@@ -786,7 +779,7 @@ function TaskCard({ phase, block, sessionId, openTask, inputActions, useInput, i
   return <section className="tripo-dsh-result" aria-label={t('taskList')}>
     <div className="tripo-dsh-task">
       <span><strong>{taskLabel(task, t)}</strong> <small><TaskProgress task={task} t={t} /></small></span>
-      <button type="button" onClick={() => openTask({ ...task, seq: task.seq ?? seq })}>{t('view')}</button>
+      <Button variant="outline" size="sm" onClick={() => openTask({ ...task, seq: task.seq ?? seq })}>{t('view')}</Button>
     </div>
     {task.errorCode && <p>{t(`error_${task.errorCode}`)}</p>}
     <TaskActions task={task} inputActions={inputActions} useInput={useInput} t={t} />
@@ -842,9 +835,9 @@ export async function apply(ctx) {
       .tripo-dsh-panel:has(> .tripo-dsh-studio) { display: flex; flex-direction: column; gap: 12px; }
       .tripo-dsh-panel h2 { margin: 0 0 12px; font-size: 16px; font-weight: 500; }
       .tripo-dsh-panel p { margin: 8px 0 12px; color: var(--dsw-alias-label-secondary); }
-      :is(.tripo-dsh-panel, .tripo-dsh-result, .tripo-dsh-header) button:not([class]) { padding: 5px 10px; border: 1px solid var(--dsw-alias-border-l3, #8886); border-radius: 8px; background: transparent; color: inherit; font: inherit; font-size: 13px; cursor: pointer; }
-      @media (hover: hover) { :is(.tripo-dsh-panel, .tripo-dsh-result, .tripo-dsh-header) button:not([class]):hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, #8882); } }
-      :is(.tripo-dsh-panel, .tripo-dsh-result, .tripo-dsh-header) button:not([class]):focus-visible { outline: 2px solid var(--dsw-alias-link, #5472ff); outline-offset: 2px; }
+      .tripo-dsh-panel button:not([class]) { padding: 5px 10px; border: 1px solid var(--dsw-alias-border-l3, #8886); border-radius: 8px; background: transparent; color: inherit; font: inherit; font-size: 13px; cursor: pointer; }
+      @media (hover: hover) { .tripo-dsh-panel button:not([class]):hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, #8882); } }
+      .tripo-dsh-panel button:not([class]):focus-visible { outline: 2px solid var(--dsw-alias-link, #5472ff); outline-offset: 2px; }
       .tripo-dsh-panel button:not([class])[aria-pressed="true"] { border-color: var(--dsw-alias-link, #5472ff); background: var(--dsw-alias-interactive-bg-active, #8882); }
       .tripo-dsh-panel button:not([class]):disabled { opacity: .4; cursor: not-allowed; }
       .tripo-dsh-thumb { width: 36px; height: 36px; object-fit: cover; border-radius: 4px; background: #202632; }
@@ -874,8 +867,11 @@ export async function apply(ctx) {
       .tripo-dsh-stagebox[data-background="light"] .tripo-dsh-stats { color: rgb(0 0 0 / 55%); }
       .tripo-dsh-toolbar { justify-content: center; gap: 2px; }
       .tripo-dsh-toolbar button[aria-pressed="true"] { background: var(--dsw-alias-button-ghost-active-fill, #ebeef2); }
-      .tripo-dsh-toolbar select { height: 28px; padding: 0 4px; border: 0; border-radius: 8px; background: transparent; color: inherit; font: inherit; font-size: 12px; cursor: pointer; }
-      @media (hover: hover) { .tripo-dsh-toolbar select:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, #8882); } }
+      button.tripo-dsh-select { min-width: 0; max-width: 100%; justify-content: space-between; }
+      .tripo-dsh-select > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .tripo-dsh-select > svg { flex: none; color: var(--dsw-alias-label-tertiary); }
+      span.tripo-dsh-wide { display: flex; min-width: 0; }
+      .tripo-dsh-wide > .tripo-dsh-select { flex: 1; }
       .tripo-dsh-overlay .tripo-dsh-animation { gap: 8px; padding-inline: 10px; font-size: 12px; }
       .tripo-dsh-document { box-sizing: border-box; display: flex; flex-direction: column; height: 100%; }
       .tripo-dsh-document .tripo-dsh-stagebox { flex: 1; }
@@ -909,7 +905,6 @@ export async function apply(ctx) {
       .tripo-dsh-controls { margin-bottom: 12px; }
       .tripo-dsh-task { justify-content: space-between; margin-top: 8px; }
       .tripo-dsh-animation label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-      .tripo-dsh-animation select { min-width: 0; max-width: 100%; font: inherit; color: inherit; background: var(--dsw-alias-bg-layer-1); }
       .tripo-dsh-task small { margin-inline-start: 4px; color: var(--dsw-alias-label-secondary); }
       .tripo-dsh-dock { box-sizing: border-box; width: calc(100% - 2 * var(--dsh-composer-side-clearance, 0px) - 4 * var(--dsh-composer-dock-inset, 4px)); margin: 0 auto; }
       .tripo-dsh-dock-bar { position: relative; isolation: isolate; box-sizing: border-box; display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; padding: 4px 12px; border: 0; border-radius: var(--dsw-radius-md, 10px); background: transparent; box-shadow: var(--dsw-elevation-panel, 0 1px 4px #0002); color: var(--dsw-alias-label-secondary); font: inherit; font-size: 13px; text-align: start; cursor: pointer; }
@@ -932,10 +927,9 @@ export async function apply(ctx) {
       .tripo-dsh-texture h3, .tripo-dsh-panel section h3 { font-size: 14px; font-weight: 500; margin: 0 0 8px; }
       .tripo-dsh-texture h3 { margin: 0; font-size: 13px; }
       .tripo-dsh-texture label:not([class]) { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
-      .tripo-dsh-texture select { box-sizing: border-box; width: 100%; height: 32px; padding: 0 8px; border: 1px solid var(--dsw-alias-border-l3, #8886); border-radius: 8px; background: var(--dsw-alias-bg-layer-1, transparent); color: var(--dsw-alias-label-primary, inherit); font: inherit; font-size: 13px; }
-      .tripo-dsh-texture textarea { display: block; width: 100%; box-sizing: border-box; resize: vertical; margin: 0; padding: 7px 8px; border: 1px solid var(--dsw-alias-border-l3, #8886); border-radius: 8px; background: transparent; color: var(--dsw-alias-label-primary, inherit); font: inherit; font-size: 13px; }
-      .tripo-dsh-texture input[type="file"] { font-size: 12px; color: var(--dsw-alias-label-tertiary); }
-      .tripo-dsh-texture input[type="file"]::file-selector-button { margin-inline-end: 8px; padding: 4px 10px; border: 1px solid var(--dsw-alias-border-l3, #8886); border-radius: 8px; background: transparent; color: var(--dsw-alias-label-primary); font: inherit; cursor: pointer; }
+      .tripo-dsh-texture textarea { display: block; width: 100%; box-sizing: border-box; resize: vertical; margin: 0; padding: 5px 8px; border: .5px solid var(--dsw-alias-border-l4, #8886); border-radius: var(--dsw-radius-md, 12px); outline: none; background: var(--dsw-alias-bg-layer-1, transparent); color: var(--dsw-alias-label-primary, inherit); font: inherit; font-size: 14px; line-height: 22px; }
+      .tripo-dsh-texture textarea:focus { border-color: var(--dsw-alias-state-business-primary, #4176e6); }
+      .tripo-dsh-texture label > button { align-self: flex-start; }
       .tripo-dsh-panel .tripo-dsh-texture p { margin: 0; font-size: 12px; }
       .tripo-dsh-texture[data-dragging] { outline: 1px dashed var(--dsw-alias-link, #5472ff); outline-offset: 6px; border-radius: 8px; }
       .tripo-dsh-images { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -945,12 +939,21 @@ export async function apply(ctx) {
       .tripo-dsh-rigging summary { width: fit-content; cursor: pointer; }
       .tripo-dsh-rigging select { margin-inline: 8px; font: inherit; color: inherit; background: var(--dsw-alias-bg-layer-1); }
       .tripo-dsh-price small { display: block; margin-top: 4px; color: var(--dsw-alias-label-tertiary); }
-      .tripo-dsh-approval { box-sizing: border-box; width: min(680px, 96vw); max-height: 90dvh; padding: 0; border: 0; border-radius: 12px; background: var(--dsw-specific-input-major, Canvas); color: var(--dsw-alias-label-primary, CanvasText); }
-      .tripo-dsh-approval::backdrop { background: rgb(0 0 0 / 40%); }
-      .tripo-dsh-assets { width: min(100%, 850px); margin-inline: auto; }
-      .tripo-dsh-asset-grid { list-style: none; display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 12px; padding: 0; }
-      .tripo-dsh-asset-grid button { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; width: 100%; text-align: start; }
-      .tripo-dsh-asset-grid img, .tripo-dsh-asset-grid .tripo-dsh-thumb { width: 100%; height: 96px; object-fit: cover; }
+      .tripo-dsh-approval[role="dialog"] { width: min(680px, 100%); max-height: 100%; padding: 0; overflow: auto; color: var(--dsw-alias-label-primary, CanvasText); }
+      .tripo-dsh-assets { width: min(100%, 880px); margin-inline: auto; padding: 24px 24px 32px; }
+      .tripo-dsh-assets h2 { margin-bottom: 16px; font-size: 18px; }
+      .tripo-dsh-assets > .tripo-dsh-controls[aria-label] { margin-bottom: 12px; }
+      .tripo-dsh-source { display: flex; align-items: center; gap: 8px; margin-bottom: 20px; font-size: 13px; color: var(--dsw-alias-label-secondary); }
+      .tripo-dsh-source .tripo-dsh-wide { flex: 0 1 280px; }
+      .tripo-dsh-asset-grid { list-style: none; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; margin: 0; padding: 0; }
+      .tripo-dsh-panel .tripo-dsh-asset-grid button { display: flex; flex-direction: column; align-items: stretch; gap: 4px; width: 100%; height: 100%; padding: 0 0 12px; overflow: hidden; border-color: var(--dsw-alias-border-l2, #8884); border-radius: 12px; text-align: start; }
+      .tripo-dsh-asset-grid img, .tripo-dsh-asset-grid .tripo-dsh-thumb { display: block; flex: none; width: 100%; height: auto; aspect-ratio: 4 / 3; margin-bottom: 6px; object-fit: cover; border-radius: 0; background: var(--dsw-alias-bg-module-platform, #8881); }
+      .tripo-dsh-asset-grid .tripo-dsh-thumb { display: flex; align-items: center; justify-content: center; box-sizing: border-box; padding: 16px; font-size: 12px; text-align: center; color: var(--dsw-alias-label-tertiary); }
+      .tripo-dsh-asset-grid .tripo-dsh-thumb[data-missing] { outline: 1px dashed var(--dsw-alias-border-l3, #8886); outline-offset: -8px; color: var(--dsw-alias-label-secondary); }
+      .tripo-dsh-asset-grid strong, .tripo-dsh-asset-grid small { padding-inline: 12px; overflow: hidden; }
+      .tripo-dsh-asset-grid strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: 13px; font-weight: 500; line-height: 20px; overflow-wrap: anywhere; }
+      .tripo-dsh-asset-grid small { font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); text-overflow: ellipsis; white-space: nowrap; }
+      [data-chat-flow-kind="command"]:has([data-tripo-dsh-ready]) { display: none; }
     `
     document.head.append(style)
     return () => style.remove()
@@ -965,7 +968,8 @@ export async function apply(ctx) {
   }
   ctx.inject(['sessions', 'uiWorkspace', 'remote.session'], scope => registerAssetLibrary(scope, namespace, asset => {
     open(asset.sessionId, [asset.taskId], asset.taskId, asset)
-  }, (sessionId, path, options, signal) => ctx.remote.workspaceFiles.readBytes(sessionId, path, options, signal)))
+  }, (sessionId, path, options, signal) => ctx.remote.workspaceFiles.readBytes(sessionId, path, options, signal),
+  (sessionId, path, signal) => ctx.remote.workspaceFiles.stat(sessionId, path, signal)))
   ctx.inject(['documentPreviews'], scope => {
     scope.effect(() => scope.documentPreviews.register({
       id: documentId, extensions: ['glb'], binaryExtensions: ['glb'], title: () => 'Tripo 3D', loading: 'renderer',
@@ -1030,9 +1034,10 @@ export async function apply(ctx) {
 
   const tabSlot = 'sidebar.right.pane.tab'
   const commands = ctx.remote.commands
+  const recordedAssets = sessionId => ctx.get('sessions')?.list.getSnapshot().byId[sessionId]?.projectionValues?.tripoAssets?.assets
   const registerWorkspace = (scope, textureApi) => scope.slots.inject(tabSlot, () => scope.slots.register({
     name: tabSlot, key: tabId, locale: namespace, inject: (sessionId) => ({
-      sessionId, textureApi, commands, sidebarRight: ctx.sidebarRight,
+      sessionId, textureApi, commands, sidebarRight: ctx.sidebarRight, recordedAssets,
       readFile: (path, options, signal) => scope.remote.workspaceFiles.readBytes(sessionId, path, options, signal),
     }),
   }, Workspace))
@@ -1063,7 +1068,7 @@ export async function apply(ctx) {
     name: header, id: tabId, locale: namespace,
     inject: (sessionId) => ({ openWorkspace: () => open(sessionId, []) }),
   }, ({ openWorkspace, t }) => <span className="tripo-dsh-header">
-    <button type="button" title={t('openWorkspace')} onClick={openWorkspace}>Tripo 3D</button>
+    <Button variant="outline" size="sm" title={t('openWorkspace')} onClick={openWorkspace}>Tripo 3D</Button>
   </span>))
 
   const dockSlot = 'conversation.input.dock'

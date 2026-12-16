@@ -1,4 +1,6 @@
 import { useState, useSyncExternalStore } from 'react'
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
+import { MenuSelect } from './select.jsx'
 
 const preset = 'tripo-3d-creator'
 const settingsEntry = 'tripo-3d'
@@ -48,36 +50,33 @@ function CreatorSettings({ useSettings, saveSettings, startSession, t }) {
     {!ready ? <p role="status">{t(settings.status === 'loading' ? 'loading' : 'creatorSettingsUnavailable')}</p> : <form onSubmit={save}>
       <div className="tripo-dsh-controls tripo-dsh-animation">
         <label>{t('creatorDefaultRegion')}
-          <select value={draft?.values.defaultRegion ?? settings.value.defaultRegion} disabled={!writable || busy}
-            onChange={(event) => change('defaultRegion', event.target.value)}>
-            <option value="auto">{t('creatorRegionAuto')}</option>
-            <option value="cn">{t('creatorRegionCn')}</option>
-            <option value="ov">{t('creatorRegionOv')}</option>
-          </select>
+          <MenuSelect label={t('creatorDefaultRegion')} value={draft?.values.defaultRegion ?? settings.value.defaultRegion}
+            disabled={!writable || busy} onChange={(value) => change('defaultRegion', value)} options={[
+              { id: 'auto', label: t('creatorRegionAuto') },
+              { id: 'cn', label: t('creatorRegionCn') },
+              { id: 'ov', label: t('creatorRegionOv') },
+            ]} />
         </label>
         <label>{t('creatorExportFormat')}
-          <select value={draft?.values.exportFormat ?? settings.value.exportFormat} disabled={!writable || busy}
-            onChange={(event) => change('exportFormat', event.target.value)}>
-            <option value="GLB">GLB</option>
-            <option value="FBX">FBX</option>
-            <option value="OBJ">OBJ</option>
-          </select>
+          <MenuSelect label={t('creatorExportFormat')} value={draft?.values.exportFormat ?? settings.value.exportFormat}
+            disabled={!writable || busy} onChange={(value) => change('exportFormat', value)}
+            options={['GLB', 'FBX', 'OBJ'].map(format => ({ id: format, label: format }))} />
         </label>
       </div>
       <p>{t('creatorSettingsScope')}</p>
       <div className="tripo-dsh-controls">
-        <button type="submit" disabled={!writable || busy || !draft}>{t('creatorSaveSettings')}</button>
-        {draft && <button type="button" disabled={busy} onClick={() => { setDraft(null); setNotice(null) }}>
+        <Button type="submit" variant="primary" size="sm" disabled={!writable || busy || !draft}>{t('creatorSaveSettings')}</Button>
+        {draft && <Button variant="outline" size="sm" disabled={busy} onClick={() => { setDraft(null); setNotice(null) }}>
           {t('creatorDiscardSettings')}
-        </button>}
+        </Button>}
       </div>
       {!writable && <p role="status">{t('creatorSettingsReadonly')}</p>}
       {notice && <p role="status">{t(notice)}</p>}
     </form>}
     <div className="tripo-dsh-controls" aria-label={t('creatorTemplates')}>
-      <button type="button" onClick={() => startSession(t, 'character')}>{t('creatorCharacter')}</button>
-      <button type="button" onClick={() => startSession(t, 'prop')}>{t('creatorProp')}</button>
-      <button type="button" onClick={() => startSession(t, 'connection')}>{t('creatorCheckConnection')}</button>
+      <Button variant="outline" size="sm" onClick={() => startSession(t, 'character')}>{t('creatorCharacter')}</Button>
+      <Button variant="outline" size="sm" onClick={() => startSession(t, 'prop')}>{t('creatorProp')}</Button>
+      <Button variant="outline" size="sm" onClick={() => startSession(t, 'connection')}>{t('creatorCheckConnection')}</Button>
     </div>
   </section>
 }
