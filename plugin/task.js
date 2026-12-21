@@ -5,13 +5,40 @@ import { isTaskExportPath, isTaskId, isTaskModelPath, isTaskPreviewPath, isTaskP
 
 const commandTimeoutMs = 120_000
 
-function parseCommandOutput(output) {
-  if (output.truncated) return undefined
+// Only object-valued commands run through the native tools. Keep partial results
+// out of account, estimate and download checks even when they contain usable IDs.
+function parseCommandOutput({ stdout, exitCode }, args) {
+  if (stdout.truncated || !Number.isInteger(exitCode)) return {}
+  let output
   try {
-    return JSON.parse(output.text)
+    output = JSON.parse(stdout.text)
   } catch {
-    return undefined
+    return {}
   }
+  if (!output || typeof output !== 'object' || Array.isArray(output)) return {}
+  if (output.exit_code !== undefined && output.exit_code !== exitCode) return {}
+  if (!Object.hasOwn(output, 'schema_version')) {
+    if (exitCode !== 0) return { httpStatus: output.http_status }
+    if (output.error !== undefined || output.ok === false || 'submission' in output || 'result' in output) return {}
+    return { data: output, legacy: true }
+  }
+
+  const { schema_version, command, ok, result, error, warnings, submission } = output
+  const expected = ['whoami', 'make'].includes(args[0]) ? args[0] : args.slice(0, 2).join(' ')
+  if (schema_version !== 'tripo.result/v1' || command !== expected
+    || output.exit_code !== exitCode || ok !== (exitCode === 0)
+    || !result || typeof result !== 'object' || Array.isArray(result)
+    || !Array.isArray(warnings) || warnings.some(value => typeof value !== 'string')) return {}
+  if (!ok) {
+    if (!error || typeof error.message !== 'string') return {}
+    return {
+      httpStatus: error.http_status,
+      submission: error.action === 'verify_submission' ? 'unknown' : submission,
+      acceptedTaskId: submission === 'accepted' && error.action === 'check_task' ? result.task_id : undefined,
+    }
+  }
+  if (error !== undefined || (submission !== undefined && submission !== 'accepted')) return {}
+  return { data: result, warnings, submission }
 }
 
 // Keep user-supplied text out of shell syntax. The relay passes an argv array to Tripo.
@@ -35,7 +62,7 @@ export async function runTripo(ctx, query, args, profile, literal = false) {
   })
   const result = await (await ctx.shell.execute(spec)).result()
   if (!literal) query.signal.throwIfAborted()
-  return { result, data: parseCommandOutput(result.stdout) }
+  return { result, ...parseCommandOutput(result, args) }
 }
 
 export function createTripoQuery(ctx, exec) {
@@ -60,11 +87,11 @@ export function tripoAccountFingerprint(marker, base) {
   return createHash('sha256').update(JSON.stringify([marker, base])).digest('hex')
 }
 
-function accountError({ result, data }, errorCode, error) {
-  if (result.exitCode === 3 || data?.exit_code === 3 || data?.http_status === 401 || data?.http_status === 403) {
+function accountError({ result, httpStatus }, errorCode, error) {
+  if (result.exitCode === 3 || httpStatus === 401 || httpStatus === 403) {
     return { errorCode: 'accountMismatch', error: 'Tripo could not use this account. Restore the original CLI credentials and retry the same task.' }
   }
-  if (result.exitCode === 8 || data?.exit_code === 8 || data?.http_status === 404) {
+  if (result.exitCode === 8 || httpStatus === 404) {
     return { errorCode: 'taskNotFound', error: 'Tripo could not find this task. Check the original account, region, and task ID.' }
   }
   if (result.exitCode === 127) return { errorCode, error: 'Tripo CLI was not found. Check that tripo is installed and available in the DSH shell.' }
@@ -111,9 +138,19 @@ async function downloadModel(ctx, query, receipt) {
         return undefined
       }
     }
-    const modelPath = await saved(files.find(file => typeof file === 'string' && /\.glb$/i.test(file)), isTaskModelPath)
-    const previewPath = await saved(files.find(file => typeof file === 'string' && /(?:^|\/)preview\.png$/i.test(file)), isTaskPreviewPath)
-    const exportPath = await saved(files.find(file => typeof file === 'string' && /\.(?:fbx|obj|stl|gltf|usdz|3mf)$/i.test(file)), isTaskExportPath)
+    const findFile = async (preferred, accept) => {
+      const selected = await saved(preferred, accept)
+      if (selected) return selected
+      for (const file of files) {
+        const path = await saved(file, accept)
+        if (path) return path
+      }
+    }
+    // Legacy task get --download only supplies files. Newer versions also
+    // identify the selected model and render, including collision suffixes.
+    const modelPath = await findFile(run.data.model_file, isTaskModelPath)
+    const previewPath = await findFile(run.data.preview, isTaskPreviewPath)
+    const exportPath = await findFile(run.data.model_file, isTaskExportPath)
     if (!modelPath && !exportPath) return failure('invalidOutput', 'The task did not produce a model file. Check the task output format in Tripo.')
     query.signal.throwIfAborted()
     return { ...receipt, ...(modelPath ? { modelPath } : {}), ...(previewPath ? { previewPath } : {}), ...(exportPath ? { exportPath } : {}) }

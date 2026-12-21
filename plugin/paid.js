@@ -123,17 +123,19 @@ async function tripoAccount(ctx, query, region, profile) {
   return { ...resolved, marker: data.key, base: data.api_base_url, balance: data.balance }
 }
 
-function oneStep(plan, result) {
+function oneStep(plan, result, base, warnings = []) {
   const steps = result?.steps
   const step = Array.isArray(steps) && steps.length === 1 ? steps[0] : null
   const payload = step?.payload
   const chain = ['rig', 'retarget', 'decimate', 'segment', 'convert'].includes(plan.operation)
-  const expectedWarnings = (result?.warnings ?? []).every(warning => (
+  const expectedWarnings = Array.isArray(result?.warnings) && [...warnings, ...result.warnings].every(warning => typeof warning === 'string' && (
     (chain && warning.startsWith('chain legality unverified: upstream task type unknown '))
     || (plan.operation === 'texture' && warning === 'remote input availability, upstream task state and server-side acceptance are not checked by this offline plan')
   ))
   const exact = jobPayloadMatches(plan, payload)
-  if (!result?.valid || step?.endpoint !== (plan.endpoint ?? endpoints[plan.operation]) || result.errors?.length || !expectedWarnings || !exact) {
+  if (result?.dry_run !== true || result.valid !== true || !Array.isArray(result.errors) || result.errors.length
+    || (result.destination !== undefined && result.destination !== new URL(base).origin)
+    || step?.endpoint !== (plan.endpoint ?? endpoints[plan.operation]) || !expectedWarnings || !exact) {
     throw new Error('Tripo CLI did not validate the exact single operation. Review the request before estimating again.')
   }
   return step
@@ -207,7 +209,7 @@ function reserveQuoteSlot(quotes, exec) {
 async function estimateOperation(ctx, query, plan, account) {
   const checked = await runTripo(ctx, query, plan.prepare, account.profile, true)
   if (checked.result.exitCode !== 0) throw new Error('The Tripo CLI could not validate this request.')
-  const { payload: { model } } = oneStep(plan, checked.data)
+  const { payload: { model } } = oneStep(plan, checked.data, account.base, checked.warnings)
   const estimatedCredits = plan.operation === 'generate' ? checked.data.generation_credits_estimate : plan.operation === 'texture' ? textureCredits[plan.quality] : processingCredits[plan.operation]
   if (!Number.isSafeInteger(estimatedCredits) || estimatedCredits <= 0) {
     throw new Error('A Tripo list-price estimate is unavailable for these options. No task was created.')
@@ -238,8 +240,14 @@ function canSubmit(account, expected, cost) {
 
 async function submitOperation(ctx, query, args, profile) {
   try {
-    const { result, data } = await runTripo(ctx, query, args, profile, true)
-    if (result.exitCode === 0 && isTaskId(data?.task_id)) return { taskId: data.task_id, status: 'queued' }
+    const { data, legacy, submission, acceptedTaskId } = await runTripo(ctx, query, args, profile, true)
+    // A --no-wait create can succeed before writing local history fails.
+    // Recover that accepted ID through normal polling, never by resubmitting.
+    const taskId = acceptedTaskId ?? (legacy || submission === 'accepted' ? data?.task_id : undefined)
+    if (isTaskId(taskId)) return { taskId, status: 'queued' }
+    if (submission === 'not_sent' || submission === 'rejected') {
+      return status('unavailable', 'Tripo did not accept this request. Check the account and request before estimating again.')
+    }
   } catch {
     // The CLI may have submitted the request before the connection closed.
   }
@@ -417,6 +425,7 @@ async function dispatchBatch(ctx, query, pending, receipt, ledger) {
       break
     }
     const result = { ...item, ...await submitOperation(ctx, query, plan.submit, quote.profile) }
+    if (result.status === 'unavailable') result.status = 'notSubmitted'
     receipt.tasks[index] = result
     try {
       await ledger.write(receipt)

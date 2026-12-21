@@ -38,7 +38,7 @@ export function isTaskModelPath(path, taskId) {
 
 export function isTaskPreviewPath(path, taskId) {
   return typeof path === 'string' && path.trim() === path && path.startsWith(`tripo-task-${taskId.slice(0, 8).toLowerCase()}-`)
-    && /^tripo-task-[a-f0-9]{8}-[A-Za-z0-9]{6}\/preview\.png$/i.test(path)
+    && /^tripo-task-[a-f0-9]{8}-[A-Za-z0-9]{6}\/preview(?:-[0-9]+)?\.(?:png|jpe?g|webp)$/i.test(path)
 }
 
 export function isTaskExportPath(path, taskId) {

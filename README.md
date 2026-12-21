@@ -26,7 +26,7 @@ both Tripo regions (China mainland and international)
    └──────────┘                                                                  │ cn / ov │
         │                                                                        └─────────┘
         ▼
-   ./tripo-out/<name>-<id8>/model.glb  preview.png  task.json   (already on the user's disk)
+   ./tripo-out/<name>-<id8>/model.glb  [preview.*]  task.json   (already on the user's disk)
 ```
 
 Runtime behavior (setup, device login, plan and confirmation, exit codes, result JSON, credit
@@ -60,10 +60,12 @@ Only `plugin/` is published; its `files` allowlist keeps everything else out of 
 
 ## Install and verify
 
-Version **0.2.3** requires DSH `>=0.2.2-rc.5 <0.4.0`. The latest `tripo-cli` is required: run `tripo --version` and
-compare it with `npm view tripo-cli version`; if it is missing or older, stop and,
-with the user's consent, install `npm install -g tripo-cli@latest`, then check the
-version again.
+Version **0.2.3** requires DSH `>=0.2.2-rc.5 <0.4.0`. Both supported CLI builds
+require Node.js 22.12.0 or newer. Compare `tripo --version`
+with `npm view tripo-cli version`. Use the latest `tripo-cli` by default. An existing
+0.11.6 installation can continue when a newer release is available. Offer the update.
+For a missing or unsupported CLI, stop. Install or upgrade only with the user's
+consent using `npm install -g tripo-cli@latest`, then check the version again.
 Standalone texture preflight additionally requires `tripo model texture --help`
 to list `--dry-run`; the baseline version alone does not establish this capability.
 If it is absent, stop that workflow until a supporting build is installed.
@@ -106,7 +108,7 @@ dsh web                                  # type / in the input box: tripo-3d and
 
 # 3. End to end (spends real credits)
 #    Ask the agent: "make a low-poly treasure chest 3D model and export FBX"
-#    Expected: doctor, device login if needed, a plan to confirm, tripo make, preview.png
+#    Expected: doctor, device login if needed, a plan to confirm, tripo make, saved files
 ```
 
 `--profile` and `--patch` are launcher flags and must come before app arguments such as `web`.
@@ -278,8 +280,14 @@ published by hand.
 ### Skills and native tools
 
 - `tripo-cli` owns the API contract: auth, region detection, task polling, downloads, exit codes
-  and the `--json` stdout line. The skills require the latest CLI
-  release; they must not bootstrap an older registry release.
+  and the `--json` stdout line. Use the response shape to distinguish the flat
+  0.11.6 output from `tripo.result/v1`. Read `result` only for that schema and
+  check the process exit code, `ok`, `exit_code` and task status separately.
+  A confirmed submission ID survives local failure. An unknown submission closes
+  the card until the user verifies the task. Never replay it automatically.
+- For `task get --download`, use the returned model and preview paths or the
+  legacy `files` list. DSH verifies workspace paths and reads the image signature
+  because an older `preview.png` can contain WebP bytes.
 - The skills own the operating manual: when to use Tripo, what to run first, how to branch on
   results, how to spend the user's credits and how to present the result.
 - DSH hosts the skill catalog, the shell sandbox, approval cards and session history.

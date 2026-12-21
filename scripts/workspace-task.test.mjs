@@ -141,6 +141,69 @@ function reply(data, exitCode = 0) {
   return { exitCode, stdout: { text: JSON.stringify(data), truncated: false } }
 }
 
+function v1(command, result, fields = {}) {
+  return { schema_version: 'tripo.result/v1', command, result, warnings: [], exit_code: 0, ok: true, ...fields }
+}
+
+test('v1 lookup distinguishes a failed remote task from a failed command, without exposing raw errors', async t => {
+  const failedTask = { task_id: taskId, status: 'failed' }
+  const failure = http_status => reply(v1('task get', failedTask, {
+    ok: false, exit_code: 1, error: { http_status, code: 'internal', message: 'private response', action: 'stop' },
+  }), 1)
+  for (const [lookup, expected, errorCode] of [
+    [reply(v1('task get', failedTask)), 'failed', undefined],
+    [failure(403), 'unknown', 'accountMismatch'],
+    [failure(404), 'unknown', 'taskNotFound'],
+    [reply(v1('task get', failedTask, { exit_code: 7 })), 'unknown', 'invalidOutput'],
+    [reply(v1('task get', failedTask, { ok: false })), 'unknown', 'invalidOutput'],
+    [reply({ ...failedTask, ...v1('task get', failedTask, { schema_version: 'tripo.result/v2' }) }), 'unknown', 'invalidOutput'],
+    [{ exitCode: 0, stdout: { text: JSON.stringify(v1('task get', failedTask)), truncated: true } }, 'unknown', 'invalidOutput'],
+    [{ exitCode: 0, stdout: { text: '{', truncated: false } }, 'unknown', 'invalidOutput'],
+  ]) {
+    const { tool, exec, calls } = await harness(t, [reply(v1('whoami', identity)), lookup])
+    const receipt = await tool.execute({ ...request, download: true }, exec)
+    assert.equal(receipt.status, expected)
+    assert.equal(receipt.errorCode, errorCode)
+    assert.doesNotMatch(JSON.stringify(receipt), /private response|mock-sensitive/)
+    assert.equal(calls.length, 2)
+  }
+})
+
+test('after an upgrade, explicit model and preview paths win and remain replayable in the same workspace', async t => {
+  const task = { task_id: taskId, status: 'success' }
+  for (const name of ['preview.jpg', 'preview.jpeg', 'preview-2.webp', 'preview.png']) {
+    const { tool, exec } = await harness(t, [reply(identity), reply(v1('task get', task)), async (command, cwd) => {
+      const directory = command.split('--out ')[1].split(' ')[0]
+      const files = ['other.glb', 'preview-3.png', 'model.glb', name].map(file => join(cwd, directory, file))
+      for (const file of files) await writeFile(file, 'fixture')
+      return reply(v1('task get', { ...task, model_file: files[2], preview: files[3], files }))
+    }])
+    const receipt = await tool.execute({ ...request, download: true }, exec)
+    assert.ok(receipt.modelPath.endsWith('/model.glb'))
+    assert.ok(receipt.previewPath.endsWith('/' + name))
+    assert.deepEqual(readTaskReceipt(tool.output.render(request, receipt)), receipt)
+  }
+})
+
+test('explicit v1 paths and files cannot point to another directory, a link or an unsupported image', async t => {
+  const task = { task_id: taskId, status: 'success' }
+  const { tool, exec } = await harness(t, [reply(v1('whoami', identity)), reply(v1('task get', task)), async (command, cwd) => {
+    const directory = command.split('--out ')[1].split(' ')[0]
+    const model = directory + '/model.glb'
+    const link = directory + '/preview.jpg'
+    const unsupported = directory + '/preview.svg'
+    await writeFile(join(cwd, model), 'model')
+    await writeFile(join(cwd, 'preview.webp'), 'unrelated')
+    await writeFile(join(cwd, unsupported), 'other')
+    await symlink(join(cwd, 'preview.webp'), join(cwd, link), 'file')
+    return reply(v1('task get', { ...task, model_file: '../model.glb', preview: directory + '/../preview.webp',
+      files: [link, unsupported, model] }))
+  }])
+  const receipt = await tool.execute({ ...request, download: true }, exec)
+  assert.ok(receipt.modelPath.endsWith('/model.glb'))
+  assert.equal(receipt.previewPath, undefined)
+})
+
 test('advertises identifiers and progress using DSH 0.2.2-rc.5 schema types', async t => {
   const { tool } = await harness(t, [])
   assert.deepEqual(tool.parameters.properties.taskId, { type: 'string' })

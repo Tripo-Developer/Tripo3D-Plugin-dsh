@@ -52,7 +52,11 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
       inject(names, apply) {
         if (names.includes('actionCards')) {
           apply({
-            actionCards: { register(kind) { calls.card = kind; return () => {} }, record(owner, decision) { calls.decisions.push(decision) } },
+            actionCards: {
+              register(kind) { calls.card = kind; return () => {} },
+              record(owner, decision) { calls.decisions.push(decision) },
+              view() { return { decisions: Object.fromEntries(calls.decisions.map(d => [d.cardId, d])) } },
+            },
             effect(run) { return run() },
           })
           return
@@ -107,7 +111,7 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
             if (retarget) {
               const [, preset] = /^retarget:animation=([^,]+),out_format=glb,export_with_geometry=true$/.exec(retarget)
               calls.animationPlans.push({ taskId: args.at(-1), preset })
-              data = { valid: true, warnings: [], errors: [], steps: [{ endpoint: '/v3/animations/retarget', payload: {
+              data = { dry_run: true, valid: true, warnings: [], errors: [], steps: [{ endpoint: '/v3/animations/retarget', payload: {
                 input: '<upstream>', animation: preset, out_format: 'glb', export_with_geometry: true,
               } }] }
             } else if (args[3] === 'anim' && args[4] === 'retarget') {
@@ -118,7 +122,7 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
               const [_, alias, bodyType] = /^rig:model=([^,]+),rig_type=([^,]+),out_format=glb$/.exec(rig)
               calls.rigPlans.push({ taskId: args.at(-1), bodyType, alias })
               const version = alias === 'v3.0' ? 'v3.0-20260909' : 'v2.5-20260210'
-              data = { valid: true, warnings: [], errors: [], steps: [{ endpoint: '/v3/animations/rig', payload: {
+              data = { dry_run: true, valid: true, warnings: [], errors: [], steps: [{ endpoint: '/v3/animations/rig', payload: {
                 input: '<upstream>', model: version, rig_type: bodyType, out_format: 'glb',
               } }] }
             } else if (args[3] === 'anim' && args[4] === 'rig') {
@@ -128,7 +132,7 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
               data = { task_id: rigTaskId }
             } else if (args.includes('--then') && args.some(arg => String(arg).startsWith('decimate:'))) {
               calls.generatePlans.push(args)
-              data = { valid: true, warnings: ['chain legality unverified: upstream task type unknown for the fixture'], errors: [], steps: [{ endpoint: '/v3/mesh/decimate', payload: { input: '<upstream>', face_limit: Number(String(args.find(arg => String(arg).startsWith('decimate:'))).split('=')[1]) } }] }
+              data = { dry_run: true, valid: true, warnings: ['chain legality unverified: upstream task type unknown for the fixture'], errors: [], steps: [{ endpoint: '/v3/mesh/decimate', payload: { input: '<upstream>', face_limit: Number(String(args.find(arg => String(arg).startsWith('decimate:'))).split('=')[1]) } }] }
             } else if (args[3] === 'make' && !args.includes('--then')) {
               const pictures = args.filter(arg => typeof arg === 'string' && /\.(png|jpe?g|webp)$/i.test(arg))
               if (args.includes('--dry-run')) {
@@ -137,13 +141,13 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
                 const payload = pictures.length === 1 ? { input: `<upload:${pictures[0]}>`, texture: true, pbr: false, model: 'v3.1-20260211' }
                   : pictures.length > 1 ? { inputs: pictures.map((path, index) => ({ [['front', 'left', 'back', 'right'][index]]: `<upload:${path}>` })), texture: true, pbr: false, model: 'P2' }
                     : { prompt: args.at(-1), texture: args.includes('texture=true'), pbr: false, model: 'P2-20260801' }
-                data = { valid: true, warnings: [], errors: [], generation_credits_estimate: pictures.length ? 30 : 20, steps: [{ endpoint, payload }] }
+                data = { dry_run: true, valid: true, warnings: [], errors: [], generation_credits_estimate: pictures.length ? 30 : 20, steps: [{ endpoint, payload }] }
               } else {
                 calls.generateSubmissions.push(args)
                 data = { task_id: state.generateId }
               }
             } else if (args.includes('--then') && args.some(arg => String(arg).startsWith('convert:'))) {
-              data = { valid: true, warnings: [], errors: [], steps: [{ endpoint: '/v3/models/convert', payload: { input: '<upstream>', format: 'FBX' } }] }
+              data = { dry_run: true, valid: true, warnings: [], errors: [], steps: [{ endpoint: '/v3/models/convert', payload: { input: '<upstream>', format: 'FBX' } }] }
             } else if (args[3] === 'model' && args[4] === 'convert') {
               data = { task_id: convertTaskId }
             } else if (args[3] === 'mesh' && args[4] === 'decimate') {
@@ -156,7 +160,7 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
               const quality = args[args.indexOf('--texture-quality') + 1]
               if (args.includes('--dry-run')) {
                 calls.plans.push(text)
-                data = { valid: true, warnings: [], errors: [], steps: [{ endpoint: '/v3/models/texture', payload: {
+                data = { dry_run: true, valid: true, warnings: [], errors: [], steps: [{ endpoint: '/v3/models/texture', payload: {
                   model, input: sourceTaskId, texture_quality: quality, pbr: false, texture_prompt: { text },
                 } }] }
               } else {
@@ -166,7 +170,7 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
               }
             }
           }
-          return { async result() { return { exitCode: 0, stdout: { text: JSON.stringify(data), truncated: false } } } }
+          return { async result() { return { exitCode: data.exit_code ?? 0, stdout: { text: JSON.stringify(data), truncated: false } } } }
         },
       },
     })
@@ -239,9 +243,40 @@ test('a next-step card prices its step, asks for approval, and records the submi
   assert.equal(result.status, 'settled')
   assert.equal(result.decision.phase, 'submitted')
   assert.deepEqual(result.decision.data, { taskId: childTaskId, region, profile, operation: 'texture', credits: 10 })
-  assert.deepEqual(calls.decisions, [result.decision])
+  assert.deepEqual(calls.decisions.map(d => d.phase), ['unknown', 'submitted'])
+  assert.deepEqual(await card.act(agent, proposal, 'run'), result)
   assert.deepEqual(calls.submissions, [prompt])
   assert.equal(calls.approvals.length, 1)
+})
+
+test('ambiguous legacy and v1 responses close the action card without offering a second charge', async t => {
+  for (const output of [{}, {
+    schema_version: 'tripo.result/v1', command: 'model texture', ok: false, exit_code: 7, warnings: [],
+    error: { code: 'submission_unknown', message: 'timeout', action: 'verify_submission' },
+    submission: 'unknown', result: { task_id: sourceTaskId },
+  }]) {
+    const { calls, agent } = await fixture(t, { output })
+    const details = { operation: 'texture', taskId: sourceTaskId, region, profile, prompt }
+    const { decision } = await calls.card.act(agent, { cardId: 'card-3', details }, 'run')
+    assert.equal(decision.phase, 'unknown')
+    assert.equal(calls.card.openPhases.includes(decision.phase), false)
+    assert.equal(decision.data.taskId, undefined)
+    assert.deepEqual(calls.submissions, [prompt])
+  }
+})
+
+test('reopening a legacy ambiguous or interrupted action card cannot create a new quote', async t => {
+  for (const [phase, status] of [['failed', 'unknown'], ['failed', 'alreadyUsed'], ['unknown', 'unknown']]) {
+    const { calls, agent, open } = await fixture(t)
+    const details = { operation: 'texture', taskId: sourceTaskId, region, profile, prompt }
+    const proposal = { cardId: 'prior', action: calls.card.action, details }
+    calls.decisions.push({ cardId: proposal.cardId, action: proposal.action, phase, data: { status } })
+    open()
+    assert.equal((await calls.card.act(agent, proposal, 'run')).decision.phase, 'unknown')
+    assert.deepEqual(calls.plans, [])
+    assert.deepEqual(calls.approvals, [])
+    assert.deepEqual(calls.submissions, [])
+  }
 })
 
 test('a declined next-step card records the decline and charges nothing', async t => {

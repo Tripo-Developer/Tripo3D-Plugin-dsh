@@ -10,14 +10,17 @@ requirement, the command form, auth, the blocking behaviour of `tripo make`, exi
 codes, credit rules and the parameter rules that fail quietly. Every `tripo ...`
 command here uses that skill's command form:
 `TRIPO_CLIENT_APP=deepseek TRIPO_DISTRIBUTION_CHANNEL=deepseek_plugin tripo <args>`
-after the main skill's latest-version check
+after the main skill's version check (0.11.6 or the latest compatible release)
 on POSIX, or the PowerShell equivalent from that skill. Repeat both tags on each
 command in a pipeline; a prefix before the first command does not tag the rest. Every recipe here is a shell
 command: if this environment cannot execute shell commands, stop and tell the user
 what is blocked instead of pretending to run them. Every recipe also spends credits,
 so it goes through that skill's "Plan first, run after the user confirms" step —
 list each API call the recipe makes and its estimated cost, get a yes, run, then
-report the billed total **and** the per-task breakdown.
+report the billed total **and** the per-task breakdown. Normalize shell JSON
+as described in the main skill: fields refer to the flat 0.11.6 payload or
+the `tripo.result/v1` envelope's `result`. Preserve partial results, errors,
+submission state and shell exit status separately.
 
 The point of these recipes is that assets land in the project's own directory
 structure. Always pass `-o` pointing at wherever the project keeps its art. `-o` is
@@ -30,7 +33,7 @@ Consider P series first for real-time, editable game assets on every platform.
 Use P2 for triangle or native quad topology; choose H when the task needs dense
 source geometry or an H-only feature. Visual quality, PBR and detailed textures do
 not imply H. Pass the chosen model explicitly, including with presets: installed
-CLI versions may still use older defaults. Disclose P2's higher credit cost
+CLI releases use P2 by default unless a model is supplied. Disclose P2's higher credit cost
 in the plan; neither mobile nor a small face budget automatically means P1. Respect an explicit user
 model choice; if it conflicts with a requirement, resolve that conflict before spending.
 
@@ -38,10 +41,10 @@ model choice; if it conflicts with a requirement, resolve that conflict before s
 | ----------------------------- | ------------------- | ----------------------------------------------------- |
 | mobile, WebGL, many instances | `--for game-mobile --model tripo-p2` | P2, face_limit 15000, 2K textures, FBX |
 | PC / console game asset       | `--for game-pc --model tripo-p2`     | P2, detailed textures, FBX |
-| animated character            | `--for anim --model tripo-p2`        | P2, rig-check, then rig (v3.0, no `spec`), then retarget idle + walk |
+| animated character            | `--for anim --model tripo-p2`        | P2, rig-check, then an adaptive rig (no `spec`), then retarget idle + walk |
 
-PBR is opt-in: tripo-cli 0.8.0/0.8.1 presets (all except `print`) turn PBR on, so
-always add `-p pbr=false` (and `texture:pbr=false` on a chained texture step) unless
+PBR is opt-in and the supported CLI releases default to off.
+Always add `-p pbr=false` (and `texture:pbr=false` on a chained texture step) unless
 the user explicitly asks for PBR; a game engine or "high quality" does not imply it.
 
 Override the face budget when the project has a stricter one:
@@ -60,7 +63,7 @@ Check the selected model's capabilities against the project budget:
   The request carries `model=P2-20260801` (the API rejects the alias itself).
   Generation costs 100 bare / 110 textured credits before optional extras.
 - **P1** (`--model tripo-p1`, 50–20000 faces) — an optional lower cost alternative
-  (30–50 generation credits), used only when the user names it or picks it.
+  (cost not estimated by the CLI), used only when the user names it or picks it.
   A small budget or low-poly style alone does not force this version; no quads.
 - **H v3.1** (`--model tripo-v3.1`) — select for dense source geometry, budgets
   beyond P2's limits, or `smart_low_poly`, `generate_parts` and `geometry_quality`,
@@ -74,9 +77,11 @@ tripo make "an ornate treasure chest, fantasy style" --for game-pc --model tripo
   -p pbr=false -o ./assets/models --json --yes
 ```
 
-For a set of props, generate them one at a time and check each `preview.png` before
-continuing — a bad seed early is cheaper to catch than at the end of a batch. For
-genuinely large sets use `tripo batch run manifest.yaml`, which is resumable.
+For a set of props, inspect each available preview at the actual returned path
+before continuing. For genuinely large sets use `tripo batch run manifest.yaml
+--retries 0 --json` after preflighting and confirming every job. Follow the reference's
+version-specific recovery rules, preserve state files and task IDs, and never
+repeat uncertain or accepted work.
 
 ## LOD chain from one source
 
@@ -88,7 +93,7 @@ spending. Generate the source once:
 tripo make "a stone golem, dense high-poly source" --model tripo-v3.1 -p pbr=false -p texture_quality=detailed --json --yes
 ```
 
-Record its `task_id` from the result JSON. Replace `GENERATION_TASK_ID` in both
+Record its successful `task_id` from the normalized result payload. Replace `GENERATION_TASK_ID` in both
 commands below with that same actual ID. Every LOD starts from the source, not
 from `@last`, which would refer to the latest reduced model. The commands can run
 in separate shell calls; no shell variable needs to persist.
@@ -130,16 +135,19 @@ returns no atlas image; independent `uv` is a separately billed operation.
 ```bash
 tripo make "a wooden cart with detachable wheels" --model tripo-v3.1 -p generate_parts=true \
   -p texture=false -p pbr=false --json --yes                    # parts at generation time
-tripo make @last --then texture:pbr=false --json --yes          # texture the parts afterwards
+tripo make GENERATION_TASK_ID --then texture:pbr=false --json --yes  # texture the verified generated parts
 tripo make hero.glb --then segment:v2.0-20260430,complete --json --yes   # split an existing mesh, then close the cut faces
 ```
 
-- `generate_parts` (v3.1 only, +20 credits) outputs editable parts; it needs bare
+Use the recorded successful generation ID and original account in place of
+`GENERATION_TASK_ID`. Each paid step requires the confirmed plan.
+
+- `generate_parts` (v3.1 +20 credits; H3.5 +30) outputs editable parts; it needs bare
   geometry (see `tripo-3d`), hence the separate texture step.
 - `segment` splits any model; `v2.0-20260430` adds `segmentation_granularity=simple|balanced|detailed`
   and `split_by_connectivity`. `complete` fills the holes segmentation leaves
   (`completion_mode=quick_cap` is the cheap cap-only variant). Export single parts with
-  `tripo model convert @last --format FBX -p 'part_names=["wheel_l","wheel_r"]'` —
+  `tripo model convert <task_id> --format FBX -p 'part_names=["wheel_l","wheel_r"]'` —
   list values need the `-p` form, `--then` cannot carry them.
 
 ## Characters with animation
@@ -155,21 +163,28 @@ Explicit control over the rig and clips:
 
 ```bash
 tripo make "a robot soldier, T-pose" --model tripo-p2 -p pbr=false \
-  --then rig-check,rig:model=rig-v3.0,spec=mixamo,out_format=fbx --json --yes \
-  | tripo anim retarget --animation preset:idle preset:walk preset:run --json
+  --then rig-check,rig:model=rig-v3.0,spec=mixamo,out_format=fbx --json --yes
+tripo anim retarget RIG_TASK_ID --animation preset:idle preset:walk preset:run --json --yes
 ```
+
+Use the second command after the rig step has succeeded. Extract the actual
+successful rig ID from the normalized payload and substitute `RIG_TASK_ID`.
+A stopped rig-check is not a rig. Do not pipe an unchecked result.
 
 - Prompt for a **T-pose** — rigging quality depends heavily on it. From a reference
   image that is not in T-pose, generate one first:
   `tripo generate text-to-image "full-body front view of <character>" -p template=t_pose --json --yes`
-  (or `tripo generate image-to-image ref.png -p template=t_pose`), then
-  `tripo generate image-to-model @last --model tripo-p2 -p pbr=false` and rig from there.
+  (or `tripo generate image-to-image ref.png -p template=t_pose`), then read
+  the successful image task ID and run
+  `tripo generate image-to-model <image_task_id> --model tripo-p2 -p pbr=false --json --yes`.
+  Rig the verified model.
 - `rig-check` is free and returns the body type: `biped`, `quadruped`, `hexapod`,
   `octopod`, `avian`, `serpentine`, `aquatic`. Rig with the type it recommends and
   the model for it — `rig:rig_type=quadruped,model=rig-v2.5` in a chain,
   `--rig-type quadruped --model rig-v2.5` on `tripo anim rig`; a biped takes `rig-v3.0`,
-  and the default type is `biped`. `--for anim` always rigs with v3.0, so write an
-  animal's chain with `--then`.
+  and the default type is `biped`. The built-in anim chain uses the rig-check
+  recommendation; an omitted rig model selects v2.5 for quadrupeds and v3.0 otherwise.
+  Explicit rig models win.
 - `--spec unity` (v3.0 rig) gives a Unity Humanoid skeleton and `--spec mixamo` a
   Mixamo-compatible one; with `mixamo`, when the final format is FBX add
   `fbx_preset=mixamo` on the convert step so bone naming and axes match.
@@ -182,8 +197,8 @@ tripo make "a robot soldier, T-pose" --model tripo-p2 -p pbr=false \
   Specs are biped-only; `actorcore`, `unity`, `unreal`, `vrm` require v3.0.
 - `--animate-in-place` for locomotion clips driven by game code rather than root motion.
 - Retarget is billed per animation (10 credits each) and accepts at most five per task.
-  `--then retarget:` carries a single clip; use the piped `tripo anim retarget
-  --animation a b c` form for several.
+  `--then retarget:` carries a single clip; use `tripo anim retarget
+  <rig_task_id> --animation a b c` for several.
 - To animate a mesh the project already has:
   `tripo make hero.glb --then rig-check,rig:model=rig-v3.0,retarget:preset:walk --json --yes`
 
@@ -212,7 +227,7 @@ tripo make "a robot soldier, T-pose" --model tripo-p2 -p pbr=false \
 
 ## Wiring into the project
 
-After a successful run, use the result JSON path matching the target format. For the
+After a successful run, verify that the files exist at the normalized result path. For the
 default `ar-web` chain with triangle output and successful downloads,
 `source_model_file` is the source GLB for Three.js and
 `model_file` is the final USDZ for iOS. With an explicit `--then`, source download
@@ -220,4 +235,6 @@ is disabled; use `source_task_id` to fetch the source GLB when needed. Other pre
 generally put the final output at `model_file`. Do the
 integration work the user actually asked for — add the loader call, register the
 prefab, update the asset manifest — rather than stopping at "the file is generated".
-Check `preview.png` first so a wrong asset does not get wired in.
+Inspect the actual returned preview image when available. For a failed local
+download, recover the same task ID. Unknown submissions or partial results
+require reconciliation before new paid work.

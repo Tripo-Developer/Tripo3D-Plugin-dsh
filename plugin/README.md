@@ -40,9 +40,11 @@ through the plugin itself, so no approval is needed and the notice can be ignore
 ## Requirements
 
 - A dsh session whose agent can run shell commands with network access.
-- Node.js LTS and the latest [`tripo-cli`](https://www.npmjs.com/package/tripo-cli).
-  The agent compares `tripo --version` with `npm view tripo-cli version` and, with
-  your consent, runs `npm install -g tripo-cli@latest` when it is missing or older.
+- Node.js 22.12.0 or newer and [`tripo-cli`](https://www.npmjs.com/package/tripo-cli).
+  The agent compares `tripo --version` with `npm view tripo-cli version`.
+  The latest release is recommended. You can keep using 0.11.6 if it is already
+  installed. The agent stops for a missing or unsupported CLI and asks before
+  installing or updating with `npm install -g tripo-cli@latest`.
   Standalone texture preflight also requires `tripo model texture --help` to list
   `--dry-run`; if it does not, that workflow stops until a supporting build is installed.
 - A Tripo account on either site. You can sign up during the first login, and new
@@ -54,7 +56,7 @@ Choose the default region and export format in the Tripo plugin settings.
 To connect an account, ask for a model in a conversation, for example
 "make a low-poly treasure chest 3D model". The agent:
 
-1. Checks `tripo-cli` and, with your consent, installs the latest release.
+1. Checks `tripo-cli` and asks before installing or updating it.
 2. Asks which Tripo site your account is on (see [Regions](#regions)).
 3. Starts a device login and shows a verification URL and a one-time code. Open the
    URL, sign in on that site, enter the code and click **Authorize**. The CLI stores
@@ -115,8 +117,10 @@ agent shows a plan — the steps, the files it will write and the estimated cost
 waits for your confirmation. Unknown fees are **not estimated**, not zero. P2 is the
 P-series default and costs more credits than H/P1, P1 is used only when you name it or
 pick it as the lower cost option, and the model is chosen explicitly by use.
-Planning is not a server-enforced authorization gate. After the run it reports the credits actually billed.
-Failed tasks are not charged.
+Planning is not a server-enforced authorization gate. After the run the agent
+reports confirmed charges and flags any unknown amounts. If a submission is
+unconfirmed, check task history and account usage before starting new work.
+For a known task ID, check or download the same task instead of generating again.
 
 ## Regions
 

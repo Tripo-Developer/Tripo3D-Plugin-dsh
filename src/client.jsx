@@ -10,6 +10,7 @@ import { registerAssetLibrary } from './assets.jsx'
 import { registerCreatorClient } from './creator.jsx'
 import { encodeImage, FullscreenApproval, ModelOperationForm, motionLabel, useTextureVersions } from './retexture.jsx'
 import { MenuSelect } from './select.jsx'
+import { isPreviewImageName, previewAttachmentInfo, previewMediaType } from './preview.mjs'
 
 const tabId = '@vastai/tripo-dsh/workspace'
 const tabKind = 'tripo-workspace'
@@ -411,14 +412,16 @@ function taskLabel(task, t) {
 function TaskThumb({ path, readFile, label }) {
   const [url, setUrl] = useState('')
   useEffect(() => {
+    setUrl('')
     if (!path || !readFile) return undefined
     const controller = new AbortController()
     let objectUrl = ''
     readWorkspaceModel(readFile, path, controller.signal).then(reply => {
       if (controller.signal.aborted || !reply?.ok) return
       const data = reply.value?.data instanceof Uint8Array ? reply.value.data : reply.value instanceof Uint8Array ? reply.value : null
-      if (!data) return
-      objectUrl = URL.createObjectURL(new Blob([data], { type: 'image/png' }))
+      const type = previewMediaType(data)
+      if (!type) return
+      objectUrl = URL.createObjectURL(new Blob([data], { type }))
       setUrl(objectUrl)
     }).catch(() => {})
     return () => {
@@ -593,7 +596,7 @@ function CommandCard({ node, readFile, openTask, openFile, t }) {
   </section>
 }
 
-const nextStepPhases = ['submitted', 'declined', 'failed', 'dismissed']
+const nextStepPhases = ['submitted', 'declined', 'failed', 'dismissed', 'unknown']
 const nextStepOperations = ['generate', 'texture', 'rig', 'retarget', 'decimate', 'segment', 'convert']
 
 function nextStepReceipt(data) {
@@ -602,20 +605,24 @@ function nextStepReceipt(data) {
 
 function NextStepCard({ proposal, decision, summary, fallback, act, openTask, onSubmitted, t }) {
   const [pending, setPending] = useState(false)
-  const [error, setError] = useState(false)
+  const [error, setError] = useState()
   const step = proposal.details
   if (!nextStepOperations.includes(step?.operation)) return fallback
-  const phase = nextStepPhases.includes(decision?.phase) ? decision.phase : undefined
-  const offer = !decision || phase === 'declined' || phase === 'failed'
+  // Older cards recorded ambiguous submissions as failed, with the actual status in data.
+  const phase = ['unknown', 'alreadyUsed'].includes(decision?.data?.status) ? 'unknown'
+    : nextStepPhases.includes(decision?.phase) ? decision.phase : undefined
+  const offer = error !== 'submit_unknown' && (!decision || phase === 'declined' || phase === 'failed')
   const run = async verb => {
     setPending(true)
-    setError(false)
+    setError(undefined)
+    const lostReply = verb === 'run' ? 'submit_unknown' : 'cardFailed'
     try {
       const result = await act(verb)
-      if (!result || result.status === 'refused' || result.status === 'unconfirmed') setError(true)
+      if (!result || result.status === 'unconfirmed') setError(lostReply)
+      else if (result.status === 'refused') setError('cardFailed')
       else if (result.decision?.phase === 'submitted') onSubmitted(nextStepReceipt(result.decision.data))
     } catch {
-      setError(true)
+      setError(lostReply)
     } finally {
       setPending(false)
     }
@@ -623,11 +630,11 @@ function NextStepCard({ proposal, decision, summary, fallback, act, openTask, on
   return <>
     <header className="tripo-dsh-card-header">
       <span>Tripo 3D · {t(`stage_${step.operation}`)}</span>
-      {phase && <span role="status">{t(`card_${phase}`)}</span>}
+      {!pending && phase && <span role="status">{t(`card_${phase}`)}</span>}
     </header>
     <div className="tripo-dsh-card-body">
       {summary}
-      {error && <p role="alert">{t('cardFailed')}</p>}
+      {!pending && phase !== 'submitted' && (error || phase === 'unknown') && <p role="alert">{t(error ?? 'submit_unknown')}</p>}
       {offer && <footer>
         <Button variant="ghost" size="sm" disabled={pending} onClick={() => run('dismiss')}>{t('cardDismiss')}</Button>
         <Button variant="primary" size="sm" disabled={pending} onClick={() => run('run')}>{t(pending ? 'cardPricing' : 'cardRun')}</Button>
@@ -995,9 +1002,12 @@ export async function apply(ctx) {
     id: 'tripo.generate', label: guideText().menuGenerate, failureLabel: guideText().menuFailed,
     run: async () => {
       const blob = await read()
-      const type = Object.values(imageMediaTypes).includes(blob.type) ? blob.type : imageMediaTypes[extensionOf(name)]
+      const isPreview = isPreviewImageName(name)
+      const preview = isPreview ? previewAttachmentInfo(name, new Uint8Array(await blob.slice(0, 12).arrayBuffer())) : undefined
+      if (isPreview && !preview) throw new Error('Unsupported image')
+      const type = preview?.type ?? (Object.values(imageMediaTypes).includes(blob.type) ? blob.type : imageMediaTypes[extensionOf(name)])
       if (!type) throw new Error('Unsupported image')
-      requestImages(sessionId, [new File([blob], name, { type })])
+      requestImages(sessionId, [new File([blob], preview?.name ?? name, { type })])
       open(sessionId, [])
     },
   })

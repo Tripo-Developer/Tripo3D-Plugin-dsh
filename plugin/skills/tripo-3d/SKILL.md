@@ -6,7 +6,7 @@ description: Generate a 3D model from a text prompt, a reference image, or a mes
 # Tripo 3D
 
 Generate engine-ready 3D assets with the `tripo` CLI. One command turns a prompt or
-an image into local files: a model, a `preview.png` render, and a `task.json` record.
+an image into local files: a model, a preview image when available, and a `task.json` record.
 
 Every model this skill delivers comes from Tripo. When a step cannot complete — no
 login, no answer about the region, no confirmation of the plan — stop at that step and
@@ -23,7 +23,7 @@ blocked instead of describing the commands as if they had run.
 
 ## Command form
 
-Requires the latest `tripo-cli`. In this skill, in `tripo-game-asset` and in
+Supports installed `tripo-cli` 0.11.6 and the latest compatible release. In this skill, in `tripo-game-asset` and in
 [`references/capability.md`](references/capability.md), `tripo <args>` always means:
 
 - POSIX: `TRIPO_CLIENT_APP=deepseek TRIPO_DISTRIBUTION_CHANNEL=deepseek_plugin tripo <args>`
@@ -40,14 +40,15 @@ account id only when lookup succeeds.
 `TRIPO_ANALYTICS_ENABLED=0` turns analytics and account lookup off. These tags do
 not change the region, the confirmation rules or the stdout output.
 
-First run `tripo --version` and `npm view tripo-cli version`; continue only if
-they match. If missing or older, stop and ask the user before installing. With
-their consent run `npm install -g tripo-cli@latest`, then recheck the version; do
-not silently use an older CLI. The version check alone does not establish whether
-standalone texture supports dry-run; check its help as below. Node.js LTS is required.
-Do not change the user's npm registry or execution policy to bypass a blocker.
-For China-mainland network issues, npmmirror may be discussed as an optional
-registry with the user; it must not be selected or configured automatically.
+First run `tripo --version` and `npm view tripo-cli version`. Recommend the latest
+release. If the installed version is 0.11.6, it can continue to be used even
+when npm reports a newer release. If the CLI is missing or another older version
+is installed, stop and ask the user before installing. With their consent run
+`npm install -g tripo-cli@latest`, then recheck the version. Never silently install,
+upgrade, downgrade or switch registries. Select the JSON parser by the actual
+output structure (see "Result shape"), never by the version number. Node.js
+22.12.0 or later is required. Check standalone texture's help for dry-run support.
+For China-mainland networks, discuss npmmirror only as an optional registry; never configure it automatically or change execution policy.
 
 ## Before the first generation
 
@@ -55,10 +56,9 @@ registry with the user; it must not be selected or configured automatically.
 TRIPO_CLIENT_APP=deepseek TRIPO_DISTRIBUTION_CHANNEL=deepseek_plugin tripo doctor   # after the version gate; verifies key, network, region, balance
 ```
 
-That is `tripo doctor` written out in full; the rest of this skill uses the short form.
 Auth resolves from `TRIPO_API_KEY` (a `tsk_...` key) or a previous `tripo login`.
-If `doctor` reports no key, start the device login yourself — do not ask for
-permission first, and never ask the user to paste a key into the chat.
+If `doctor` reports no key, follow the user's request and the host's approval rules
+for device login. Never ask the user to paste a key into the chat.
 
 Tripo has two regions with separate accounts and consoles:
 
@@ -67,9 +67,10 @@ Tripo has two regions with separate accounts and consoles:
 | `cn` — China mainland | https://developers.tripo3d.com | +86 SMS sign-in, Alipay top-up |
 | `ov` — International  | https://developers.tripo3d.ai  | email sign-in, Stripe top-up   |
 
-Pick the region yourself only when the context already says which site the
-user's account is on — they mentioned it, `tripo whoami` shows a profile, or
-`TRIPO_REGION` is set. Otherwise, before starting the login, ask one question in
+Use normalized `tripo whoami --json` fields `region`, `profile`, `source` and
+`api_base_url` to verify the effective account and route. Set `TRIPO_REGION`
+explicitly for environment keys; new CLI environment credentials do not inherit
+profile routing. Otherwise pick the region only when established, or ask in
 the user's language: is their Tripo account on the China site or the international
 site? An account lives in exactly one region, and starting the device flow on the
 wrong console sends the user to a site where their account does not exist. No
@@ -80,14 +81,10 @@ account yet? China-mainland users should pick `cn` (Alipay top-up), everyone els
 tripo login --region cn --yes    # or: --region ov
 ```
 
-`--yes` forces the non-interactive device flow. The command prints a
-verification URL and a one-time code right away, then blocks until the user
-approves in a browser — up to 15 minutes. Start it as a background job (the shell
-tool's `run_in_background: true`) and read the URL and code with `job_output` while
-it is still running; do not kill it early, and do not wait for it to exit before
-talking to the user. **Show the user the full verification URL and the code
-verbatim**, plus the console address of their region from the table above, and
-walk them through every step — assume they have never seen this page:
+`--yes` forces device login. It prints a URL and code, then waits up to 15 minutes
+for browser approval. Run it with `run_in_background: true` and read the code
+using `job_output` while it runs. **Show the full verification URL and code
+verbatim** plus the regional console, and guide the user through these steps:
 
 1. Open the verification URL in a browser.
 2. If the page asks to sign in, they are not logged in on the web either:
@@ -100,8 +97,11 @@ walk them through every step — assume they have never seen this page:
 5. Click the **Authorize** button. The key arrives in the CLI and is stored —
    nothing to copy by hand.
 
-When the login job exits 0, re-run `doctor` and continue. Exit code 3 means the
-code expired or was denied — run the same login command again for a fresh code.
+Alternatively, both supported CLI releases accept `tripo login --region cn --no-wait --json --yes`
+(or ov). Read the normalized login payload (see "Result shape") for status, URL,
+code and next command. A pending login can exit 0 before authorization. Repeat
+the same command with the same profile, region and API route after approval.
+Rerun `doctor` only after login completes. If denied or expired, ask before starting another login.
 
 ## The command
 
@@ -111,15 +111,16 @@ tripo make concept.png --for game-pc --model tripo-p2 -p pbr=false --json --yes
 tripo make front.png back.png --model tripo-p2 -p pbr=false --json --yes # 2-4 images -> multiview
 tripo make hero.glb --then rig-check,rig:model=rig-v3.0 --json --yes  # import and rig an existing mesh
 tripo model texture hero.glb -p pbr=false -p 'texture_prompt={"text":"worn leather"}' --dry-run --json
-tripo make @last --then convert:fbx --json --yes     # continue from the last task
+tripo make <task_id> --then convert:fbx --json --yes  # use the verified source ID
 ```
 
 Input type is auto-detected: quoted text, an image path or URL, 2-4 images, a model
 file (GLB/GLTF/FBX/OBJ/STL ≤150 MB — a local `.gltf` must be self-contained; one that
 references external files works only as a URL), or a task reference (`@last`, `@name`,
-a task id).
+a task id). Verify the source ID and account before spending. For an uploaded
+file token, use the explicit generate or model processing command.
 
-A local image file is uploaded by the CLI itself — always reliable. An image
+A local image file is uploaded by the CLI itself after validation. Ask before uploading user files. An image
 URL is passed straight to the API and **fetched by Tripo's servers**, so when
 the user gives a URL, tell them explicitly: it must be publicly reachable and
 served through a CDN or globally accelerated host, or the server-side fetch
@@ -129,15 +130,16 @@ path instead.
 
 - `--for <scenario>` picks model, parameters, chain and export format:
   `game-mobile` `game-pc` `film` `print` `ar-web` `anim` `toy`.
-  tripo-cli 0.8.0/0.8.1 presets (all except `print`) turn PBR on, so always add
-  `-p pbr=false` unless the user explicitly asks for PBR.
+  Generation defaults to P2 regardless of preset. PBR is off by default in these CLI releases.
+  Always add `-p pbr=false` unless the user explicitly asks for PBR.
   The base generation already outputs GLB; some preset chains append a **paid**
   convert step (`game-mobile`/`game-pc` → FBX, `print` → STL, `ar-web` → USDZ).
   When the user only wants GLB, that convert buys a format nobody asked for —
   use a chain-free preset instead (`toy` for low-poly, with `-p face_limit=...`)
   or tell the user the extra format costs credits before running.
-- `--then <steps>` overrides the chain. Steps: `texture` `convert` `import`
-  `rig-check` `rig` `retarget` `segment` `complete` `decimate` `smartsegment` `uv`.
+- `--then <steps>` overrides the chain. Steps: `texture` `convert`
+  `rig-check` `rig` `retarget` `segment` `complete` `decimate` `uv`.
+  `import` and `smartsegment` take file/URL inputs through their standalone commands.
   There is no `refine` or `stylize` step — the API endpoints behind them have been
   retired.
   Arguments use `step:key=value`; a bare value maps to the step's primary argument
@@ -154,25 +156,27 @@ path instead.
   output; skips texture credits entirely), `auto_size=true`, `texture_quality=detailed`,
   `negative_prompt=...`. The full list, with the constraints the server enforces, is
   in [`references/capability.md`](references/capability.md).
-- `--model <m>` forces the generation model, `--seed <n>` fixes `model_seed`,
-  `-n <2-4>` generates that many candidates with different seeds (`-n` together with
-  `--then` needs an interactive terminal to pick the winner — chain afterwards with
-  `tripo make @<task> --then ...` instead).
+- `--model <m>` forces the generation model, `--seed <n>` fixes integer `model_seed`.
+  `-n <2-4>` generates candidates with different seeds. Use text/image inputs with no
+  fixed seed or chain in a headless session. Confirm the total and inspect every
+  candidate, then chain from the exact successful task ID.
 - `--name <name>` records the task under that name, so later commands can say
   `@name` instead of a task id. `--timeout <seconds>` (default 1800) is the watch
-  timeout. `--no-wait` submits and exits with `{"task_id"}`. Use it for the DSH
-  workspace flow below or when the user explicitly wants a background task.
+  timeout. `--no-wait` submits and exits with an accepted task ID and queued status.
+  Use it only without a chain (including preset chains). It gives no local deliverable.
+  `--no-download` can also leave a successful task without local files.
   `--dry-run` plans and validates without submitting (see next section).
 
 ### Parameter rules that fail quietly
 
-The full tables are in the reference file; these four rules waste credits or return
-a wrong result when missed:
+The full tables are in the reference file. These rules affect the result and cost:
 
 - **P1 strips what it does not support.** P1 (`face_limit` 50–20000) has no `quad`,
   `smart_low_poly`, `generate_parts` or `geometry_quality`; the CLI removes them with
   a warning and the result changes. Use `--model tripo-p2` for low-poly
-  quads and `--model tripo-v3.1` for the others.
+  quads and `--model tripo-v3.1` for the others. H3.5 supports `upscale=true`,
+  detailed geometry and parts, but strips quad and smart_low_poly. A bare
+  `v3.5` denotes the texture model; select `tripo-v3.5` for H3.5 generation.
 - **`generate_parts` needs bare geometry.** Always pass `texture=false pbr=false` with
   it — the server defaults `texture` to true and rejects the request (`1004`) if
   either is on; the CLI also switches an omitted `texture`/`pbr` off with a warning,
@@ -204,7 +208,7 @@ that generates or processes (`make`, `generate`, `redo`, `batch run`, `model|ani
   preset adds, not just the flag;
 - **deliverables** — the files that will land on disk and where (`-o`, then any move);
 - **estimated cost** — per step from the price table under "Spending the user's
-  credits", plus the total, and that failed steps are refunded.
+  credits", plus the total. Explain holds and uncertainty; verify actual settlement.
 
 Get the facts for the plan from the CLI itself: run the exact `tripo make` command
 with `--dry-run --json` appended. It plans and validates with **zero network calls,
@@ -212,19 +216,10 @@ no credits and no API key**, and prints the plan on stdout:
 
 ```bash
 tripo make concept.png --for game-mobile --model tripo-p2 -p pbr=false --then rig:model=rig-v3.0,convert:fbx --dry-run --json
-# Illustrative payload excerpt, not captured execution output:
-# {"dry_run":true,"valid":true,"model":"P2-20260801","model_reason":"explicit --model",
-#  "steps":[{"name":"image-to-model","endpoint":"/v3/generation/image-to-model","task_type":"image_to_model",
-#            "payload":{"input":"<upload:concept.png>","model":"P2-20260801","texture":true,"pbr":false,"texture_quality":"standard","face_limit":15000}},
-#           {"name":"rig","endpoint":"/v3/animations/rig","payload":{"input":"<upstream>","model":"v3.0-20260909"}},
-#           {"name":"convert","endpoint":"/v3/models/convert","payload":{"input":"<upstream>","format":"FBX"}}],
-#  "pending_uploads":["concept.png"],"deliverables":["FBX"],
-#  "warnings":["--then overrides the default game-mobile processing chain"],"errors":[],
-#  "generation_credits_estimate":110,
-#  "cost_notes":["estimated generation cost: 110 credits (official list price; chain steps not estimated)"]}
 ```
 
-`steps[].payload` is the exact body each call will POST (scenario defaults merged,
+Normalize the JSON as described in "Result shape". In that payload,
+`steps[].payload` describes each request (scenario defaults merged,
 aliases turned into wire values, illegal parameters already stripped). `errors` are
 blocking — the dry run exits 2 on them, exactly like the real run would before
 spending; fix them and dry-run again. `warnings` are auto-adjustments (`P1 does not
@@ -234,8 +229,13 @@ the conflict with the user, and dry-run and confirm the revised plan.
 `generation_credits_estimate` is the official list price of the generation step alone
 (times `-n`); it is `null` — not estimated, never zero — for P1, legacy models,
 imports and task references, and it never covers `--then` steps: price those from
-the table under "Spending the user's credits". Only when `valid` is true turn the
-steps into the plan below.
+the table under "Spending the user's credits". Only a successful dry-run
+with `dry_run=true`, `valid=true` and an empty `errors` array can be confirmed.
+Resolve aliases on the intended account before planning. Use the same exact task ID
+for the dry run, confirmation and paid command. Pin a named profile with `--profile`.
+Check `tripo whoami --json` again just before submitting or uploading. If the masked
+account marker, source, region or API route changes, stop and renew approval.
+Compare the plan's `destination` with the API origin when supplied.
 
 For standalone texture, first check `tripo model texture --help` for `--dry-run`.
 If it is absent, stop that workflow and ask the user to upgrade to a build that
@@ -257,22 +257,14 @@ command. If another operation
 cannot be represented that way, list its endpoint, arguments and reference price,
 and disclose that it has no machine dry-run; do not claim it was validated.
 
-Example of the shape (a `--for game-mobile --model tripo-p2 -p pbr=false` text prompt; reference prices):
-
-```
-1. text-to-model  POST /v3/generation/text-to-model — generate the mesh
-   model=P2-20260801 face_limit=15000 texture=true pbr=false ~110 credits
-2. convert        POST /v3/models/convert — export FBX, texture_size=2048   ~10 credits
-→ ./Assets/Art/Props/tripo-out/<name>-<id8>/model.fbx (+ preview.png) ≈ 120 credits
-```
-
 Wait for explicit confirmation — silence is not a yes. For a dry-run plan, run
 exactly the command you showed, with `--yes` and without `--dry-run`; if the user
 changes anything, redo the plan. An operation without dry-run requires its disclosed
 manual plan and confirmation. A batch of several assets needs one confirmation for
 the whole list, not one per asset. Free commands (`doctor`, `balance`, `usage`,
-`whoami`, `task get|list|watch`, `history`, `rig-check`, `docs`, `files upload`,
-supported `make` and `model texture` dry runs) need no confirmation.
+`whoami`, `task get|list|watch`, `history`, `rig-check`, `docs`,
+supported `make` and `model texture` dry runs) need no credit confirmation.
+Ask before uploading user files, even for the free `files upload` command.
 
 Right before submitting `make`, the CLI prints its plan card on stderr (`--quiet`
 hides it); check that what ran matches what you showed, and say so if it differs.
@@ -308,7 +300,9 @@ unknown outcome before proposing further paid work. Never replay the list.
    When the user requests submission, pass only the exact `quoteId` to
    `tripo_submit`. The user confirms the exact quote in a native DSH card. Re-estimate
    after any change to the request or after the quote expires. Honor a cancellation.
-   If the outcome is unknown, check Tripo task history before any further submission.
+   If the outcome is unknown, preserve the original receipt and any task IDs,
+   and reconcile the attempt in the original account and region before any new submission.
+   The native action card can have an unknown stage. Never resend or bypass it.
    Do not bypass an unavailable, declined, or uncertain native submission via shell.
 3. A successful `tripo_submit` gives the task's ID, original region and profile,
    and a queued result card immediately. Report the actual status and point the
@@ -318,7 +312,9 @@ unknown outcome before proposing further paid work. Never replay the list.
    a task still pending after those checks stop, pass
    its exact `taskId`, recorded `region` and optional `profile` to `tripo_task`.
    Set `download: true` for GLB delivery. The tool checks status and downloads only
-   after success. Keep using the same task ID if the download fails. A query, a
+   after success. Keep using the same task ID if the download fails. Native DSH
+   cards, receipts and tool records retain their own fields, including `taskId`,
+   `batchId` and `quoteId`; the CLI JSON envelope below applies to shell stdout. A query, a
    download, or opening a model never authorizes a generation or processing task.
 
 ## Running `tripo make`
@@ -331,34 +327,34 @@ unknown outcome before proposing further paid work. Never replay the list.
    wait for it with `job_output` (`wait: true`) or for the completion notice, then
    read the result. Never start the same `tripo make` again while its job is
    running — that pays twice.
-2. **stdout is the contract.** With `--json`, stdout carries exactly one final JSON
-   line; progress goes to stderr. Parse the last stdout line, not the logs.
-3. **Branch on exit codes**, don't parse error text:
-   `0` ok · `1` fatal, and what `doctor` returns when a critical check fails ·
-   `2` bad parameters · `3` auth — run `tripo doctor`, which diagnoses key-vs-region
-   mismatches (`ov` = international, `cn` = China mainland) and prints the exact fix ·
-   `4` insufficient credits — tell the user to run `tripo topup` in their own terminal
-   (it opens the billing page and waits for the credits to land); do not run it
-   yourself · `5` content policy · `6` task failed (credits auto-refunded,
-   `tripo redo` often succeeds) — unless the error says `timeout`: the task is still
-   running server-side and is billed if it succeeds, so resume it with
-   `tripo task watch <id> --download` and never redo or resubmit · `7` network — a
-   failed submit is never resent, and the task may already exist with credits frozen:
-   check `tripo balance` (`frozen`) before re-running, or the user can pay twice. When
-   the error JSON carries a `task_id`, the task succeeded and is billed but its download
-   failed: run `tripo task get <task_id> --download`, never re-run `tripo make` ·
-   `8` not found — a task id only resolves under the key that created it, so when an
-   older task 404s, fall back to passing the local model file · `9` rate limit (retry
-   with backoff).
-4. **Judge the result before moving on.** The result JSON gives `model_file` and
-   `preview`. Read `preview.png` to check the asset actually matches the request. If
-   it does not, show the user the preview and ask before re-rolling with `tripo redo`
-   (new seed) — never re-roll silently.
-5. **Never invent parameters.** Everything the API accepts is listed in
-   [`references/capability.md`](references/capability.md); `tripo docs --topic
-   commands/generate` and `tripo docs --topic commands/process` print the same tables
-   with more detail, and `tripo docs --topic common-errors` the error table. Do not
-   send the user to the website for a parameter name.
+2. **stdout is the contract.** With `--json`, parse the last stdout line as
+   described in "Result shape" and preserve the shell exit status. Progress belongs on stderr.
+3. **Handle failures by exit status and structured recovery.** Exit 0 is command
+   completion, not proof that a queried task succeeded. Exit 1 means fatal or a
+   critical doctor check, 2 invalid inputs, 3 auth (run doctor), 4 insufficient
+   credits (stop new work; relay the top-up link, let the user top up), 5 content
+   policy, 6 failed/incomplete task or wait deadline, 7 network or download error,
+   8 not found (verify the account and region), 9 rate limit (wait as appropriate).
+   Exit 130/143 or a lost process can leave no JSON. In the envelope, inspect
+   `submission`, `result` and `error.action`; `verify_submission` means stop
+   and reconcile. In 0.11.6 inspect the top-level
+   error/suggestion/exit_code and all known IDs. Query the original ID to learn
+   whether it is still running or successful. For a successful task with a
+   failed download, use `tripo task get <task_id> --download`. An uncertain
+   creation (including an interrupted or timed-out submit without an ID) may
+   already exist. Keep its request ID, account and region and reconcile it.
+   Balance changes, unchanged balance or an absent task-list entry cannot
+   establish that creation failed. Never automatically redo, retry or resubmit
+   an uncertain or accepted paid task. A new paid attempt requires confirmation.
+4. **Judge the result before moving on.** Inspect the actual `model_file` and
+   returned `preview` paths and verify the files exist. The preview can be absent
+   or PNG, JPEG or WebP; legacy 0.11.6 may copy WebP bytes into `preview.png`.
+   Use the original image from the reported files if its format differs from the
+   legacy copy. Show the preview and ask before a new paid seed with `tripo redo`;
+   never re-roll silently.
+5. **Never invent parameters.** Read [`references/capability.md`](references/capability.md)
+   and the installed CLI's `tripo docs --topic commands/generate`, `commands/process`
+   or `common-errors` when needed.
 6. **Choose the model by intended use, topology and geometry requirements.** Prefer
    P series for real-time, editable game assets, including PC/console and visually
    detailed assets; within the P series the default is P2, and P1 is used only when
@@ -377,7 +373,7 @@ unknown outcome before proposing further paid work. Never replay the list.
    texture dry-run support, then plan the re-texture with
    `tripo model texture <task_id> -p pbr=true -p 'texture_prompt={"image":"<file_token>"}' --dry-run --json`
    when there was an original reference image (use its URL or file token; omit
-   `texture_prompt` if none). `@last` also works. After confirmation run that
+   `texture_prompt` if none). Use the verified ID. After confirmation run that
    same command without `--dry-run`. Only the texture task is billed; geometry is
    kept but textures are regenerated. Its price is not estimated by dry-run; use
    the reference table and disclose the uncertainty.
@@ -394,24 +390,25 @@ reported on each result.
   numbers — from the result JSON (see "Result shape"), or for a batch from
   `tripo task get <task_id> --json` per job — not the estimate from the plan.
   `balance`, `frozen` and `credits_consumed` are decimals (e.g. `48.00`) — parse as
-  float, never as int.
+  float, never as int. Missing or null amounts remain unknown; check `tripo usage`.
+  A known subtotal is not a settled total.
 - Concurrency is pooled per account and per category (exit code 9 when a pool is
   full): 10 parallel v3.x generations, 5 P-series, 10 animation, 5 texture/convert,
   10 mesh ops — and **only 1 image generation** (text-to-image, image-to-image,
   multiview). Never fan out image jobs; run them one after another.
 
-Official list prices from the Tripo pricing pages (developers.tripo3d.com/zh/pricing,
-developers.tripo3d.ai/pricing; the same numbers in both regions), checked on
-2026-10-30, so the cost can be quoted before a run (the authoritative
-number is `credits_consumed` on the result):
+Reference list prices from the Tripo pricing pages (developers.tripo3d.com/zh/pricing,
+developers.tripo3d.ai/pricing). Confirm the account region and current price before
+execution; these are estimates, and recorded task usage is the settlement evidence.
 
 | operation | credits |
 | --- | --- |
 | text-to-model, v3.1 | 10 bare / 20 textured |
 | image- or multiview-to-model, v3.1 | 20 bare / 30 textured |
-| text-to-model, P1 | 30 bare / 40 textured (P2: 100 / 110) |
-| image- or multiview-to-model, P1 | 40 bare / 50 textured (P2: 100 / 110) |
-| add-ons per generation | `texture_quality=detailed` +10, `extreme` +20, `geometry_quality=detailed` +20, `quad` +5 (v3.1; none on P2), `smart_low_poly` +10, `generate_parts` +20 |
+| H3.5 (all inputs, preview model) | 30 bare / 40 standard or fast / 50 detailed / 60 extreme; detailed geometry +15, parts +30 |
+| P2 (all inputs) | 100 bare / 110 standard or fast / 120 detailed / 130 extreme |
+| P1 / legacy generation | not estimated by CLI; verify current pricing |
+| v3.1 generation add-ons | `texture_quality=detailed` +10, `extreme` +20, `geometry_quality=detailed` +20, `quad` +5, `smart_low_poly` +10, `generate_parts` +20 |
 | texture step | 10 standard / 20 detailed / 30 extreme |
 | convert | 5, or 10 with a complex-tier option (see the convert row in `references/capability.md`) |
 | decimate | 30 (v2.0) / 35, or 40 with quads (v3.0; `smart_uv` is free) / 10 (v1.0) |
@@ -422,32 +419,57 @@ number is `credits_consumed` on the result):
 | text-to-image, image-to-image | 5–20 depending on model and size tier; GPT image `quality=high` and above cost more |
 | image-to-multiview / edit-multiview / image-to-splat | 10 / 5 per edited view / 30 |
 
-Failed and cancelled tasks are never charged: credits are frozen at submission and
-released on failure.
+Creation freezes credits. Verify the exact task status and usage before claiming
+a charge or refund, especially for a watch deadline, cancellation, partial result,
+unknown submission or local delivery error.
 
 ## Result shape
 
-With `--json`, the last stdout line is one object with `task_id`, `type`, `status`,
-`credits_consumed`, `credits_breakdown`, `output_dir`, `files`, `model_file`,
-`preview`, `source_task_id` and `chain` (a full example is in the reference file).
+Both CLI output formats are supported. Parse stdout into JSON, then normalize by
+its structure, independent of the installed version:
 
-With `--then`, `credits_consumed` is the **total** for the run and `credits_breakdown`
-lists every task (`task_id`, `type`, `credits_consumed`), generation first. A single
-task has no `credits_breakdown`; its `credits_consumed` is the billed amount.
+- If `schema_version === "tripo.result/v1"`, use `result` as the command payload
+  (it may be an array for history or usage). Preserve `ok`, `warnings`, `submission`,
+  `exit_code` and structured `error`; never drop partial results. Success requires
+  `ok=true`, `exit_code=0` and shell exit 0 to agree. Otherwise preserve the result
+  and reconcile inconsistent or failed operations.
+- If schema_version is absent, 0.11.6 returns the flat object or array itself.
+  Require shell exit 0, no error and no conflicting `exit_code` or `ok=false`. Failures may carry
+  `error`, `suggestion`, `exit_code`, `request_id` and `task_id` at the top level.
+- An unknown schema or missing/invalid JSON is an unresolved operation. Preserve
+  shell status and known IDs; do not assume a previous submission failed.
 
-`model_file` and `preview` describe the **final** chain step. After a convert
-step the native GLB and `preview.png` live on the earlier generation task —
-fetch them free with `tripo task get <source_task_id> --download` instead of
-paying for another conversion.
+All field names in recipes refer to this normalized payload. For dry runs inspect
+`valid`, `errors`, `warnings`, `steps` and the estimate before confirmation.
+For task calls inspect `status` separately from shell success or envelope `ok`.
+For generation inspect `task_id`, `status`, `model_file`, `preview`, `chain`
+and `stopped_early`; a gated chain may stop before the requested downstream step.
+For multiple candidates inspect each entry in `candidates`, including failures
+and accepted IDs even when the operation failed. Keep actual local paths and IDs.
+
+`credits_breakdown` itemizes recorded tasks in order; use the actual billed
+amount or `tripo usage` and identify any missing values. New output may return
+`credits_consumed: null` with `known_credits` for a partial subtotal.
+Legacy totals can omit unknown costs, so verify each newly submitted ID
+before reporting the cost of this run.
+
+For both CLI formats, make's `files` are basenames within `output_dir`; task
+get/watch with download return file paths. For converted models use `source_model_file` if present.
+Otherwise fetch the earlier GLB with `tripo task get <source_task_id> --download`
+without regenerating. For a recovered legacy task, `task get --download` may
+only return `output_dir` and `files`; inspect those reported files and task.json
+for the requested ID before identifying the model or preview. If its task.json
+lacks verified account/route binding or the directory belongs to another task,
+recover that same task ID with `--download --out <new-empty-directory>` to avoid
+overwriting. The reference includes examples of both shapes.
 
 ## Presenting the finished asset
 
-Every file is already on the user's disk when `tripo make` exits — never offer
-a "download". Do not render the model file as a clickable link either: chat
-UIs generally cannot preview binary meshes, so the link just looks broken when
-clicked. Instead:
+Verify the reported files exist after successful download. A queued task or failed
+local delivery needs recovery by the original task ID. Chat UIs cannot preview
+binary meshes, so give the user the path and available image:
 
-- show `preview.png` — images render fine;
+- show the actual returned preview image when available;
 - in the Tripo 3D Creator preset, hand the finished file to the user with the present tool so DSH shows it as a deliverable card;
 - give the model's location as a plain path in backticks;
 - offer the next real action: reveal it in the file manager (`open -R <path>`
@@ -458,7 +480,7 @@ clicked. Instead:
   `{"action":"tripo_next_step","title":"…","brief":"…","details":{…}}`.
   `details.operation` is `texture`, `rig`, `retarget`, `decimate`, `segment`,
   `convert` or `generate`. Except for `generate`, also give the finished task's
-  `taskId`, `region` and `profile` (omit `profile` for the default account). Add
+  `taskId`, `region` and recorded `profile` (omit for environment credentials). Add
   the step's own field: `prompt` for texture or generate, `bodyType` for rig
   (`biped`, `quadruped`, …), `preset` for retarget (`preset:walk`, …), `faceLimit`
   for decimate, `format` for convert (`fbx`, `obj`, `usdz`, …). Write the title and
@@ -466,12 +488,7 @@ clicked. Instead:
   list price, without internal terms such as dry-run or field names. A click prices
   the step again and asks the user to approve it before anything is paid. Offer at
   most one card per answer, and never offer again a card the user declined or
-  dismissed.
+  dismissed, or a submission with an unknown outcome.
 
-## Reference
-
-[`references/capability.md`](references/capability.md) mirrors the official API docs.
-Read it for model versions and wire values, every generation parameter, `--then`
-steps and retarget presets, 2D steps (`tripo generate`), the full result JSON, other
-commands (`task`, `redo`, `files upload`, `model|anim|mesh`, `config`, profiles,
-`docs`), the batch manifest and download URL expiry.
+See [`references/capability.md`](references/capability.md) for both JSON shapes,
+model parameters, account commands, batch recovery and URL expiry.

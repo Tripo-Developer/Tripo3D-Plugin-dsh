@@ -35,7 +35,7 @@ test('workspace demo is opt-in and renders only recognised sample task IDs', asy
 
 test('release metadata and shared regional package stay consistent', () => {
   const { name, version } = JSON.parse(read('plugin/package.json'));
-  const [current] = releases;
+  const [current] = releases.filter(entry => !entry.startsWith('Unreleased\n'));
   assert.equal(name, '@vastai/tripo-dsh');
   assert.equal(current.split('\n')[0], version);
   assert.ok(read('README.md').includes(`Version **${version}**`), 'README.md must name the version');
@@ -56,7 +56,8 @@ test('candidate runbooks and examples cannot bypass the version or model gate', 
 });
 
 test('model selection is explicit, use-based and keeps alternatives', () => {
-  for (const alias of ['H3.1', 'P1.0', 'P2.0']) assert.ok(capability.includes(alias), `missing CLI 0.8 alias ${alias}`);
+  for (const alias of ['H3.1', 'H3.5', 'P1.0', 'P2.0']) assert.ok(capability.includes(alias), `missing CLI alias ${alias}`);
+  assert.match(capability, /tripo-v3\.5.*v3\.5-20261108.*upscale/);
   assert.match(capability, /P2[^\n]*more credits than H\/P1/);
   assert.match(capability, /50–20000/);
   assert.match(capability, /48–50000[\s\S]*48–25000/);
@@ -73,7 +74,7 @@ test('P2 is the P-series default; P1 only when the user names or picks it', () =
   assert.match(flat(capability), /Within the P series the default is P2; choose P1 only when the user names it or picks it/);
   assert.match(capability, /\| `tripo-p2` \|[^\n]*\| P series default:/);
   assert.match(capability, /\| `tripo-p1` \|[^\n]*only when the user names it or picks it/);
-  assert.match(flat(game), /an optional lower cost alternative \(30–50 generation credits\), used only when the user names it or picks it/);
+  assert.match(flat(game), /an optional lower cost alternative \(cost not estimated by the CLI\), used only when the user names it or picks it/);
   assert.match(flat(read('README.md')), /P1 is used only when the user names it or picks it/);
   assert.match(flat(read('plugin/README.md')), /P1 is used only when you name it or pick it/);
   assert.match(flat(releases.find(entry => entry.startsWith('0.2.0 (legacy tripo-dsh)\n')) ?? ''), /P-series default; P1 is used only when the user names it or picks it/);
@@ -83,11 +84,10 @@ test('P2 is the P-series default; P1 only when the user names or picks it', () =
   assert.doesNotMatch(flat(all + read('README.md') + read('plugin/README.md')), /Choose P1 deliberately|lower cost matters and its capabilities fit|capabilities or lower cost suit|P1 remains/);
 });
 
-test('processing and image lifecycle match the candidate contract', () => {
-  assert.match(capability, /CLI 0\.8\.0\/0\.9\.0 default to `v3\.0-20260909` for every body type/);
-  assert.match(capability, /CLI 0\.10\.0 and later default to `v2\.5-20260210` for `quadruped` and `v3\.0-20260909` otherwise/);
+test('processing and image lifecycle match both supported contracts', () => {
+  assert.match(capability, /Both supported CLIs default to `v2\.5-20260210` for `quadruped` and `v3\.0-20260909` otherwise/);
   assert.match(capability, /An explicitly selected rig model takes precedence; resolve incompatibilities before submission/);
-  assert.match(capability, /Otherwise, pass the model by body type: `model=rig-v3\.0` for `biped`[^\n]*`model=rig-v2\.5` \(`v2\.5-20260210`, the official animal rig\)[^\n]*raw API default is `v1\.0-20240301`/);
+  assert.match(capability, /built-in anim chain obtains its body type from rig-check[^\n]*raw API default is `v1\.0-20240301`/);
   assert.match(capability, /v2\.5\/v3\.0/);
   assert.match(capability, /avian[\s\S]*others[\s\S]*no presets/);
   assert.match(capability, /fast[\s\S]*v3\.5-20260815/);
@@ -115,12 +115,16 @@ test('every generation and texture command keeps PBR off unless asked', () => {
   for (const c of checked.filter(c => !addsPbrLater(c))) assert.match(c, /-p pbr=false|texture:pbr=false/, c);
   for (const l of flat.split('\n').filter(l => /^\s+params: \{|defaults: \{/.test(l))) assert.match(l, /pbr: false/, l);
   assert.match(main, /7\. \*\*PBR is opt-in\.\*\*/);
-  assert.match(all, /tripo-cli 0\.8\.0\/0\.8\.1 presets \(all except `print`\) turn PBR on, so\s+always add\s+`-p pbr=false`/);
+  assert.match(all, /PBR is off by default in these CLI releases\.\s+Always add `-p pbr=false`/);
   assert.doesNotMatch(all, /"pbr":true|pbr=true\s+~|detailed PBR|PBR hero/);
 });
 
 test('CLI dependency and plan disclosure do not promise enforcement', () => {
-  assert.match(main, /Requires the latest `tripo-cli`/);
+  assert.match(main, /Supports installed `tripo-cli` 0\.11\.6 and the latest compatible release/);
+  assert.match(main, /npm view tripo-cli version/);
+  assert.match(main, /installed version is 0\.11\.6, it can continue to be used even\s+when npm reports a newer release/);
+  assert.match(main, /another older version\s+is installed, stop and ask the user before installing/);
+  assert.match(main, /Never silently install,\s+upgrade, downgrade or switch registries/);
   assert.match(main, /npm install -g tripo-cli@latest\b/);
   assert.doesNotMatch(main, /npx tripo-cli@latest|npm install -g tripo-cli@\d/);
   for (const text of [main, read('README.md'), read('plugin/README.md')].map(t => t.replace(/\s+/g, ' '))) {
@@ -133,11 +137,68 @@ test('CLI dependency and plan disclosure do not promise enforcement', () => {
   assert.doesNotMatch(all, /~?5\s*[x×]|five times/i);
 });
 
-test('API facts: model has no fallback and URLs last about 2 hours', () => {
+test('API facts: model has no fallback and output URLs must be refreshed', () => {
   assert.doesNotMatch(all, /API fallback|falls back to H/);
-  assert.doesNotMatch(all, /five minutes|anything with `--dry-run`/);
-  assert.match(capability, /about 2 hours/);
+  assert.doesNotMatch(all, /about 2 hours|anything with `--dry-run`/);
+  assert.match(capability, /short-lived \(often about five minutes\)/);
   assert.match(capability, /request without `model` returns `1004 model is required`/);
+});
+
+test('CLI payload examples cover both protocols and partial results', () => {
+  const examples = [...capability.matchAll(/```json\n([\s\S]*?)\n```/g)].map(match => JSON.parse(match[1]));
+  const legacyPlan = examples.find(value => !value.schema_version && value.dry_run);
+  const newPlan = examples.find(value => value.schema_version === 'tripo.result/v1' && value.result.dry_run);
+  const legacy = examples.find(value => !value.schema_version && value.status === 'success');
+  const versioned = examples.find(value => value.schema_version === 'tripo.result/v1' && value.ok && value.result.status === 'success');
+  const partial = examples.find(value => value.schema_version === 'tripo.result/v1' && !value.ok);
+  assert.equal(newPlan.ok, true);
+  assert.equal(newPlan.exit_code, 0);
+  for (const plan of [legacyPlan, newPlan.result]) {
+    assert.equal(plan.dry_run, true);
+    assert.equal(plan.valid, true);
+    assert.deepEqual(plan.errors, []);
+    assert.equal(plan.generation_credits_estimate, 110);
+  }
+  assert.equal(legacy.status, 'success');
+  assert.ok(legacy.task_id && legacy.preview.endsWith('.png'));
+  assert.ok(legacy.files.every(file => !file.includes('/')));
+  assert.equal(versioned.exit_code, 0);
+  assert.equal(versioned.result.status, 'success');
+  assert.ok(versioned.result.task_id && versioned.result.preview.endsWith('.webp'));
+  assert.ok(versioned.result.files.every(file => !file.includes('/')));
+  assert.equal(partial.error.action, 'download');
+  assert.equal(partial.result.status, 'success');
+  assert.ok(partial.result.task_id && partial.submission === 'accepted' && partial.exit_code !== 0);
+  const flat = all.replace(/\s+/g, ' ');
+  assert.match(flat, /Select the JSON parser by the actual output structure .*never by the version number/);
+  assert.match(flat, /\btask_id\b[\s\S]*?candidates/);
+  assert.match(flat, /`ok=true`, `exit_code=0` and shell exit 0 to agree/);
+  assert.match(flat, /`dry_run=true`, `valid=true` and an empty `errors` array/);
+  assert.match(flat, /query can succeed while its task is failed or still queued/);
+  assert.match(flat, /old preview\.png copy may contain WebP bytes/);
+  assert.match(flat, /basenames in make's `files` array/);
+  assert.match(flat, /Use the same exact task ID for the dry run, confirmation and paid command/);
+  assert.doesNotMatch(all, /tripo (?:make|generate \S+|model \S+) @last\b/);
+  assert.match(flat, /Never run the old CLI against a v1 batch/);
+  assert.match(flat, /Task get\/watch with download return file paths/);
+  assert.match(flat, /task\.json lacks verified account\/route binding/);
+  assert.match(flat, /tripo task get <task_id> --download --out <new-empty-directory> --json/);
+});
+
+test('legacy and versioned recovery preserve account, state, and accepted IDs', () => {
+  const flat = all.replace(/\s+/g, ' ');
+  assert.match(flat, /`submission=unknown`, `error\.action=verify_submission`/);
+  assert.match(flat, /unchanged balance or an absent task-list entry cannot establish that creation failed/);
+  assert.match(flat, /0\.11\.6 uses `assets\.yaml\.state\.json`/);
+  assert.match(flat, /Use `--retries 0` for legacy paid batches/);
+  assert.match(flat, /pending, failed, unknown, corrupt or missing state, do not rerun that manifest/);
+  assert.match(flat, /tripo batch run assets.yaml --concurrency 2 --retries 0 --json/);
+  assert.match(flat, /versioned CLI uses `assets\.yaml\.state\.v1\.json`/);
+  assert.match(flat, /never use it as recovery for an uncertain or accepted task/i);
+  assert.match(flat, /`TRIPO_API_KEY`; set the intended `TRIPO_REGION` explicitly/);
+  assert.match(flat, /actual credential and route/);
+  assert.match(flat, /native action card can have an unknown stage\. Never resend or bypass it/);
+  assert.match(flat, /native DSH cards, receipts and tool records retain their own fields/i);
 });
 
 test('texture preflight is capability-gated and uses the same request with guidance', () => {

@@ -160,24 +160,40 @@ function registerNextStepCard(ctx, handler) {
     verbs: { run: { writes: true } },
     openPhases: ['declined', 'failed'],
     statusGuidance: 'Tripo next-step cards: submitted means the user approved the price and the step is running as taskId; '
-      + 'do not submit it again. declined means the user turned down the price. failed means nothing was submitted; the card can retry it.',
+      + 'do not submit it again. unknown means submission may have succeeded. Check usage and task history, never replay it. '
+      + 'declined means the user turned down the price. failed means nothing was submitted and the card can retry it.',
     async act(agent, proposal) {
+      // DSH dispatches the run verb even for a settled card. Older releases
+      // recorded an uncertain create as "failed" with status "unknown".
+      const previous = ctx.actionCards.view?.(agent.session)?.decisions?.[proposal.cardId]
+      if (previous?.phase === 'failed' && ['unknown', 'alreadyUsed'].includes(previous.data?.status)) {
+        return record(agent, proposal, 'unknown', { status: 'unknown' })
+      }
+      if (previous && !['declined', 'failed'].includes(previous.phase)) return { status: 'settled', decision: previous }
       const step = proposal.details
       const sessionId = agent.session.id
       const signal = AbortSignal.timeout(10 * 60_000)
+      let unconfirmed
       try {
         const quote = await handler.quote(sessionId, step.operation === 'generate'
           ? { operation: 'generate', prompt: step.prompt, model: step.model ?? 'tripo-p2', texture: true }
           : { operation: step.operation, sourceTaskId: step.taskId, region: step.region, ...(step.profile ? { profile: step.profile } : {}),
             prompt: step.prompt, bodyType: step.bodyType, preset: step.preset, faceLimit: step.faceLimit, format: step.format, quality: step.quality }, signal)
         // Submission asks the user to approve this price before anything is paid.
-        const receipt = await handler.submit(sessionId, quote.quoteId, signal)
+        const receipt = await handler.submit(sessionId, quote.quoteId, signal, () => {
+          // Close the card after approval, before dispatch. A restart must
+          // never issue a new quote for a possibly charged attempt.
+          unconfirmed = record(agent, proposal, 'unknown', { status: 'unknown' })
+        })
         if (receipt.status === 'queued' && receipt.taskId) {
           return record(agent, proposal, 'submitted', { taskId: receipt.taskId, region: receipt.region, ...(receipt.profile ? { profile: receipt.profile } : {}),
             operation: step.operation, credits: quote.estimatedCredits })
         }
-        return record(agent, proposal, receipt.status === 'cancelled' ? 'declined' : 'failed', { status: receipt.status })
+        if (receipt.status === 'cancelled') return record(agent, proposal, 'declined', { status: receipt.status })
+        if (['unavailable', 'expired'].includes(receipt.status)) return record(agent, proposal, 'failed', { status: receipt.status })
+        return unconfirmed ?? record(agent, proposal, 'unknown', { status: 'unknown' })
       } catch {
+        if (unconfirmed) return unconfirmed
         return record(agent, proposal, 'failed', { status: 'unavailable' })
       }
     },
@@ -245,7 +261,7 @@ export function registerRetextureRemote(ctx, config) {
       return { ...quote, ...(quotedOperation && quotedOperation !== 'texture' ? { operation: quotedOperation } : {}), ...(sourceTaskId ? { sourceTaskId } : {}) }
     },
 
-    async submit(sessionId, quoteId, signal) {
+    async submit(sessionId, quoteId, signal, beforeDispatch = undefined) {
       if (!isTaskId(quoteId)) throw new Error('Use the quote ID shown for this Tripo operation.')
       const exec = await sessionExecution(ctx, sessionId, signal)
       const query = createTripoQuery(ctx, exec)
@@ -298,6 +314,7 @@ export function registerRetextureRemote(ctx, config) {
           } else if (approving.signal.aborted) {
             receipt = { ...source, ...failure('cancelled', 'This Tripo request was cancelled before submission.') }
           } else {
+            beforeDispatch?.()
             attempted = true
             // Replacing an estimate cannot cancel a request already dispatched to Tripo.
             approved.query.signal = signal

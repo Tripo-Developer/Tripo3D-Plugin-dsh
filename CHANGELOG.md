@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Support both the flat CLI 0.11.6 output and `tripo.result/v1` in the native tools
+  and skills. Existing 0.11.6 installations can continue after an update is offered.
+- Retain accepted task IDs after local failures and close action cards for
+  unconfirmed submissions to prevent duplicate paid requests.
+- Use the downloaded PNG, JPEG or WebP render, including older files saved as
+  `preview.png` with WebP content.
+
 ## 0.2.3
 
 - The asset page asks DSH to read the six newest conversations, or the chosen

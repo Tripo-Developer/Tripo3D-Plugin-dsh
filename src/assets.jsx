@@ -3,6 +3,7 @@ import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import { readWorkspaceModel, taskRecoveryKey } from '../plugin/workspace.js'
 import { startCreatorSession } from './creator.jsx'
 import { MenuSelect } from './select.jsx'
+import { previewMediaType } from './preview.mjs'
 
 const panel = 'tripo-assets'
 const recentSessions = 6
@@ -30,8 +31,9 @@ function AssetThumb({ asset, readFile, statFile, t }) {
         return
       }
       const data = reply.value?.data instanceof Uint8Array ? reply.value.data : reply.value instanceof Uint8Array ? reply.value : null
-      if (!data) return
-      objectUrl = URL.createObjectURL(new Blob([data], { type: 'image/png' }))
+      const type = previewMediaType(data)
+      if (!type) return
+      objectUrl = URL.createObjectURL(new Blob([data], { type }))
       setView({ url: objectUrl, missing: false })
     }).catch(() => {})
     return () => {

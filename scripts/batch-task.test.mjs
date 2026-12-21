@@ -98,7 +98,7 @@ async function generationFixture(t, { ask = async () => batchAnswer('Submit Trip
             assert.equal(args.at(-2), '--')
             if (args.includes('--dry-run')) {
               calls.plans.push(prompt)
-              data = { valid: true, generation_credits_estimate: 10, warnings: [], errors: [], steps: [
+              data = { dry_run: true, valid: true, generation_credits_estimate: 10, warnings: [], errors: [], steps: [
                 { endpoint: '/v3/generation/text-to-model', payload: { prompt, model: paidModel, texture: false, pbr: false } },
               ] }
             } else {
@@ -107,7 +107,7 @@ async function generationFixture(t, { ask = async () => batchAnswer('Submit Trip
               data = submit ? await submit(prompt, identity) : { task_id: ready }
             }
           }
-          return { async result() { return { exitCode: 0, stdout: { text: JSON.stringify(data), truncated: false } } } }
+          return { async result() { return { exitCode: data.exit_code ?? 0, stdout: { text: JSON.stringify(data), truncated: false } } } }
         },
       },
     })
@@ -118,6 +118,24 @@ async function generationFixture(t, { ask = async () => batchAnswer('Submit Trip
   }
   return { ...loadTools(), loadTools, exec, calls, controller }
 }
+
+test('a mixed v1 batch restores only accepted IDs and never reruns unknown or rejected items', async t => {
+  const { estimate, submit, loadTools, calls } = await generationFixture(t, { submit: async prompt => {
+    const index = prompts.indexOf(prompt)
+    return { schema_version: 'tripo.result/v1', command: 'make', ok: false, warnings: [], exit_code: 1,
+      submission: ['accepted', 'unknown', 'rejected'][index], result: { task_id: index ? running : ready },
+      error: { code: 'internal', message: 'private detail', action: ['check_task', 'verify_submission', 'stop'][index] } }
+  } })
+  const { batchId } = await estimate()
+  const receipt = await submit(batchId)
+  assert.equal(receipt.status, 'partial')
+  assert.deepEqual(receipt.tasks.map(t => [t.status, t.taskId]), [
+    ['queued', ready], ['unknown', undefined], ['notSubmitted', undefined],
+  ])
+  assert.deepEqual(await loadTools().submit(batchId), receipt)
+  assert.deepEqual(calls.submissions, prompts)
+  assert.doesNotMatch(JSON.stringify(receipt), /private detail/)
+})
 
 test('a batch gets one native approval, keeps ordered results after an unknown submission, and reopens without new charges', async t => {
   const { estimate, submit, loadTools, calls } = await generationFixture(t, { submit: async prompt => {
