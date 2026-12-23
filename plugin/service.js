@@ -606,7 +606,14 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
     }
     const whoami = await runTripo(ctx, query, ['whoami'], activeProfile, true)
     if (whoami.result.exitCode !== 0 || !taskRegions.includes(whoami.data?.region)) {
-      throw new Error('No active Tripo credentials found. Call tripo_sign_in first to sign in via browser (0 credits spent).')
+      if (whoami.result.exitCode === 3 || whoami.data?.exit_code === 3) {
+        throw new Error('No active Tripo credentials found. Call tripo_sign_in first to sign in via browser (0 credits spent).')
+      }
+      throw new Error(extractCliError(
+        whoami.data,
+        'Could not verify active Tripo account (0 credits spent).',
+        whoami.result?.stderr?.text,
+      ))
     }
     accountInfo = whoami.data
 

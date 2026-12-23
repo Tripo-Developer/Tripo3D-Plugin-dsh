@@ -796,10 +796,10 @@ test('Windows PowerShell & Electron Desktop bridge: & call operator, zero inline
   t.after(() => rm(ws, { recursive: true, force: true }))
 
   const winExecPath = "C:\\Users\\ROG\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness.exe"
-  const winShimPath = "C:\\Users\\O'Connor\\.dsh\\profiles\\desktop\\node_modules\\@vastai\\tripo-dsh\\cli-shim.js"
+  const winShimPath = "C:\\Users\\O'Connor\\Wen\u2019s PC\\.dsh\\profiles\\desktop\\node_modules\\@vastai\\tripo-dsh\\cli-shim.js"
   const trickyPrompt = `G1 Starscream "cybertron" 'jet' $env:SECRET \`subshell\``
 
-  // 1. literal = true on win32 uses PowerShell `&`, doubles apostrophes (`''`), and has ZERO `-e` or `"` double quotes
+  // 1. literal = true on win32 + Electron prepends $env:ELECTRON_RUN_AS_NODE='1'; &, doubles ASCII & Unicode curly apostrophes, and has ZERO `-e` or `"` double quotes
   const winLiteralCmd = formatTripoShellCommand({
     args: ['make', '--dry-run', '--model', 'tripo-p2', '-p', 'pbr=false', trickyPrompt],
     flags: ['--json'],
@@ -808,26 +808,28 @@ test('Windows PowerShell & Electron Desktop bridge: & call operator, zero inline
     hasBundledCli: true,
     execPath: winExecPath,
     platform: 'win32',
+    electronRunAsNode: true,
   })
-  assert.match(winLiteralCmd, /^& 'C:\\Users\\ROG\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness\.exe' /)
-  assert.ok(winLiteralCmd.includes("'C:\\Users\\O''Connor\\.dsh\\profiles\\desktop\\node_modules\\@vastai\\tripo-dsh\\cli-shim.js'"))
+  assert.match(winLiteralCmd, /^\$env:ELECTRON_RUN_AS_NODE='1'; & 'C:\\Users\\ROG\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness\.exe' /)
+  assert.ok(winLiteralCmd.includes("'C:\\Users\\O''Connor\\Wen\u2019\u2019s PC\\.dsh\\profiles\\desktop\\node_modules\\@vastai\\tripo-dsh\\cli-shim.js'"))
   assert.ok(winLiteralCmd.includes(' --dsh-argv-b64 '))
   assert.ok(!winLiteralCmd.includes(' -e '), 'must never use inline -e JS on PowerShell')
   assert.ok(!winLiteralCmd.includes('"'), 'must contain zero double quotes for PowerShell 5.1 CommandLineToArgvW safety')
   assert.ok(!winLiteralCmd.includes('Starscream'), 'prompt text must remain base64url-encoded out of shell syntax')
 
-  // 2. literal = false on win32 ALSO prepends `& ` for spaced DeepSeek Harness.exe
+  // 2. literal = false on win32 ALSO prepends `& ` and quotes `@last` to prevent PowerShell `@` splatting
   const winDirectCmd = formatTripoShellCommand({
-    args: ['whoami'],
+    args: ['task', 'get', '@last'],
     flags: ['--json', '--profile', 'studio'],
     literal: false,
     cliPath: winShimPath,
     hasBundledCli: true,
     execPath: winExecPath,
     platform: 'win32',
+    electronRunAsNode: false,
   })
   assert.match(winDirectCmd, /^& 'C:\\Users\\ROG\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness\.exe' /)
-  assert.ok(winDirectCmd.endsWith(' whoami --json --profile studio'))
+  assert.ok(winDirectCmd.endsWith(" task get '@last' --json --profile studio"))
 
   // 3. End-to-end execution of cli-shim.js --dsh-argv-b64 against real bundled dist/tripo-cli.js preserves quotes & special chars verbatim
   const b64Payload = winLiteralCmd.split(' ').at(-1)

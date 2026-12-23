@@ -153,11 +153,14 @@ function resolveRawCli() {
 
 if (globalFallbackMode) {
   const { spawnSync } = createRequire(import.meta.url)('node:child_process')
-  const child = spawnSync(process.platform === 'win32' ? 'tripo.cmd' : 'tripo', process.argv.slice(2), {
-    stdio: 'inherit',
-    shell: process.platform === 'win32',
-    windowsHide: true,
-  })
+  const pwshQuote = (value) => `'${String(value).replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`
+  const forwarded = process.argv.slice(2)
+  const child = process.platform === 'win32'
+    ? spawnSync('powershell.exe', [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        `& tripo${forwarded.length ? ` ${forwarded.map(pwshQuote).join(' ')}` : ''}; exit $LASTEXITCODE`,
+      ], { stdio: 'inherit', windowsHide: true })
+    : spawnSync('tripo', forwarded, { stdio: 'inherit' })
   process.exit(child.status ?? 127)
 } else {
   await import(pathToFileURL(resolveRawCli()).href)

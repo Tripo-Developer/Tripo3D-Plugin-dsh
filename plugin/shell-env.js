@@ -29,7 +29,7 @@ const SOURCE_KEY = 'DSH_TRIPO_KEY_SOURCE'
 const SHIM_PATH = fileURLToPath(new URL('./cli-shim.js', import.meta.url))
 
 export const tripoShellVariables = {
-  [CLI_KEY]: { description: 'The Tripo CLI entry shipped with this plugin (POSIX: "$DSH_TRIPO_NODE" "$DSH_TRIPO_CLI" <command>; PowerShell: & $env:DSH_TRIPO_NODE $env:DSH_TRIPO_CLI <command>).' },
+  [CLI_KEY]: { description: 'The Tripo CLI entry shipped with this plugin (POSIX: ELECTRON_RUN_AS_NODE=1 "$DSH_TRIPO_NODE" "$DSH_TRIPO_CLI" <command>; PowerShell: $env:ELECTRON_RUN_AS_NODE=\'1\'; & $env:DSH_TRIPO_NODE $env:DSH_TRIPO_CLI <command>).' },
   [NODE_KEY]: { description: 'Node.js executable that runs DSH_TRIPO_CLI.' },
   [KEY_KEY]: { description: 'Active Tripo API key supplied by the host session; read automatically by DSH_TRIPO_CLI. Never print it.' },
   [REGION_KEY]: { description: 'Active Tripo region for the current session: cn or ov.' },

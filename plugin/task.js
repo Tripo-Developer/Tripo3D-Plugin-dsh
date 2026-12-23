@@ -107,11 +107,12 @@ export function discoverCliDefaultModel(capabilityPrefix) {
 }
 
 const posixQuote = value => `'${String(value).replace(/'/g, `'\\''`)}'`
-const pwshQuote = value => `'${String(value).replace(/'/g, `''`)}'`
+// PowerShell 5.1+ treats ASCII ' and Unicode curly single quotes U+2018..U+201B as single-quote delimiters.
+const pwshQuote = value => `'${String(value).replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`
 
 function quoteShellArg(value, isWin32) {
   const str = String(value)
-  if (/^[A-Za-z0-9._:/=@+-]+$/.test(str)) return str
+  if (/^[A-Za-z0-9._:/=+-]+$/.test(str)) return str
   return isWin32 ? pwshQuote(str) : posixQuote(str)
 }
 
@@ -128,10 +129,14 @@ export function formatTripoShellCommand({
   hasBundledCli = true,
   execPath = process.execPath,
   platform = process.platform,
+  electronRunAsNode = Boolean(process.versions?.electron || process.env.ELECTRON_RUN_AS_NODE),
 }) {
   const isWin32 = platform === 'win32'
   const quotePath = isWin32 ? pwshQuote : posixQuote
-  const invokePrefix = isWin32 ? '& ' : ''
+  const electronPrefix = electronRunAsNode
+    ? (isWin32 ? "$env:ELECTRON_RUN_AS_NODE='1'; " : 'ELECTRON_RUN_AS_NODE=1 ')
+    : ''
+  const invokePrefix = `${electronPrefix}${isWin32 ? '& ' : ''}`
   if (literal) {
     const b64 = Buffer.from(JSON.stringify([...flags, ...args])).toString('base64url')
     const modeFlag = hasBundledCli ? '--dsh-argv-b64' : '--dsh-global-b64'
