@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { hasActiveTripoJobs } from './jobs.js'
-import { inspectTask, tripoAccountFingerprint } from './task.js'
+import { atomicRenameWithRetry, inspectTask, tripoAccountFingerprint } from './task.js'
 import {
   batchSubmitToolName, batchToolName, isTaskModelPath, latestTaskReceipt, parseTaskReceipt, passthroughToolName,
   readBatchReceipts, readPassthroughReceipts, readTaskReceipt, submitToolName, taskRecoveryEndpoint,
@@ -38,7 +38,7 @@ async function saveReceipt(path, receipt, accountFingerprint) {
   const temporary = `${path}.${randomUUID()}.tmp`
   try {
     await writeFile(temporary, JSON.stringify({ receipt: recoveryReceipt(receipt), accountFingerprint }), { flag: 'wx', mode: 0o600 })
-    await rename(temporary, path)
+    await atomicRenameWithRetry(temporary, path)
   } finally {
     await unlink(temporary).catch(() => {})
   }

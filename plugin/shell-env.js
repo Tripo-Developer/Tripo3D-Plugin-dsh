@@ -12,11 +12,11 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { chmod, lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { bundledCli, extractCliError } from './task.js'
+import { atomicRenameWithRetry, bundledCli, extractCliError } from './task.js'
 import { isTaskProfile, taskRegions } from './workspace.js'
 
 const CLI_KEY = 'DSH_TRIPO_CLI'
@@ -138,7 +138,7 @@ async function writeHostTripoConfigAtomically(nextConfig) {
       await mkdir(dir, { recursive: true, mode: 0o700 })
       await writeFile(tempPath, `${JSON.stringify(nextConfig, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
       await chmod(tempPath, 0o600).catch(() => {})
-      await rename(tempPath, targetPath)
+      await atomicRenameWithRetry(tempPath, targetPath)
       invalidateHostTripoCache()
       return targetPath
     } catch (err) {

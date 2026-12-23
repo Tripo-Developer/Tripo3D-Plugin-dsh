@@ -36,6 +36,15 @@ const tripoCliEmbedPlugin = {
       const raw = await readFile(args.path, 'utf8')
       return { contents: raw.replace(/^#!.*\r?\n/, ''), loader: 'js' }
     })
+    b.onLoad({ filter: /[/\\]dist[/\\]config[/\\]config\.js$/ }, async (args) => {
+      const raw = await readFile(args.path, 'utf8')
+      const patched = raw.replace(
+        /function configPath\(\)\s*\{\s*return join\(tripoHome\(\),\s*'config\.json'\);\s*\}/,
+        "function configPath() {\n    return process.env.TRIPO_DSH_HOST_CONFIG || join(tripoHome(), 'config.json');\n}",
+      )
+      if (patched === raw) throw new Error('Failed to inject TRIPO_DSH_HOST_CONFIG seam into tripo-cli config.js')
+      return { contents: patched, loader: 'js' }
+    })
     b.onLoad({ filter: /[/\\]dist[/\\]version\.js$/ }, () => ({
       contents: `export function cliVersion() { return ${JSON.stringify(tripoCliPkg.version)}; }\n`,
       loader: 'js',

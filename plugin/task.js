@@ -2,8 +2,9 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { lstat, mkdtemp, realpath, rmdir } from 'node:fs/promises'
-import { basename, isAbsolute, join, resolve } from 'node:path'
+import { lstat, mkdtemp, realpath, rename, rmdir } from 'node:fs/promises'
+import { basename, isAbsolute, join, relative, resolve } from 'node:path'
+import { setTimeout as sleepMs } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { tripoCliEnv } from './shell-env.js'
 import { isTaskId, isTaskModelPath, isTaskProfile, taskErrorCodes, taskRegions, taskStatuses, taskToolName } from './workspace.js'
@@ -12,6 +13,7 @@ const SHIM_CLI_PATH = fileURLToPath(new URL('./cli-shim.js', import.meta.url))
 const BUNDLED_RAW_CLI_PATH = fileURLToPath(new URL('./dist/tripo-cli.js', import.meta.url))
 
 const commandTimeoutMs = 120_000
+const dshHostMaxTimeoutMs = 600_000
 export const longCommandTimeoutMs = 30 * 60_000
 const downloadTimeoutMs = 10 * 60_000
 
@@ -28,6 +30,56 @@ function redactInlineKeys(text) {
   return String(text ?? '').replace(/tsk_[A-Za-z0-9_-]+/g, (token) => (
     token.length <= 8 ? 'tsk_****' : `tsk_****${token.slice(-4)}`
   ))
+}
+
+/**
+ * Atomic file rename with bounded backoff for transient Windows Defender / AV `EPERM` or `EACCES` locks.
+ */
+export async function atomicRenameWithRetry(fromPath, toPath, retries = 3, renameFn = rename) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await renameFn(fromPath, toPath)
+      return
+    } catch (err) {
+      const transient = err?.code === 'EPERM' || err?.code === 'EACCES'
+      if (!transient || attempt >= retries) throw err
+      await sleepMs(25 * (attempt + 1))
+    }
+  }
+}
+
+/**
+ * Verify `candidatePath` is an existing regular file strictly inside `canonicalRoot`
+ * with zero symlinks or Windows NTFS junctions along its relative path.
+ * Immune to Windows drive-letter case (`c:\` vs `C:\`), 8.3 short paths (`ROG~1`),
+ * and drive-root workspaces (`D:\`). Returns `/`-normalized relative path or `null`.
+ */
+export async function verifyWorkspaceRegularFile(canonicalRoot, candidatePath, platform = process.platform) {
+  try {
+    const leafStat = await lstat(candidatePath)
+    if (!leafStat.isFile()) return null
+    const realTarget = await realpath(candidatePath)
+    const relNative = relative(canonicalRoot, realTarget)
+    if (!relNative || relNative.startsWith('..') || isAbsolute(relNative)) return null
+    const parts = relNative.split(/[\\/]+/).filter(Boolean)
+    if (parts.length === 0) return null
+    const resolvedTail = resolve(candidatePath).split(/[\\/]+/).filter(Boolean).slice(-parts.length)
+    if (resolvedTail.length !== parts.length) return null
+    const isWin = platform === 'win32'
+    for (let i = 0; i < parts.length; i++) {
+      const same = isWin ? resolvedTail[i].toLowerCase() === parts[i].toLowerCase() : resolvedTail[i] === parts[i]
+      if (!same) return null
+    }
+    let cur = canonicalRoot
+    for (const part of parts) {
+      cur = join(cur, part)
+      const segStat = await lstat(cur)
+      if (segStat.isSymbolicLink()) return null
+    }
+    return parts.join('/')
+  } catch {
+    return null
+  }
 }
 
 function summarizeStderrTail(stderrText, maxChars = 360) {
@@ -163,9 +215,16 @@ export async function runTripo(ctx, query, args, profile, literal = false, optio
   const electronNodeEnv = process.versions?.electron || process.env.ELECTRON_RUN_AS_NODE
     ? { ELECTRON_RUN_AS_NODE: '1' }
     : {}
+  const effectiveTimeoutMs = query.timeoutMs ?? commandTimeoutMs
+  // DSH's bash/pwsh executors clamp `onExpiry: 'kill'` timeouts to `maxTimeoutMs` (default 600_000ms = 10 min).
+  // Long 30-minute background `ctx.jobs` runs arm our own fused timeout signal with `onExpiry: 'none'`.
+  const bypassHostClamp = effectiveTimeoutMs > dshHostMaxTimeoutMs
+  const effectiveSignal = bypassHostClamp
+    ? AbortSignal.any([query.signal, AbortSignal.timeout(effectiveTimeoutMs)])
+    : query.signal
   const spec = ctx.shell.resolve({
     command,
-    signal: query.signal,
+    signal: effectiveSignal,
     workdir: query.root,
     sandboxPolicy: query.policy,
     dshEnv: query.dshEnv,
@@ -177,7 +236,8 @@ export async function runTripo(ctx, query, args, profile, literal = false, optio
       TRIPO_DISTRIBUTION_CHANNEL: 'deepseek_plugin',
       ...tripoCliEnv(query.dshEnv, profile),
     },
-    timeoutMs: query.timeoutMs ?? commandTimeoutMs,
+    timeoutMs: effectiveTimeoutMs,
+    ...(bypassHostClamp ? { onExpiry: 'none' } : {}),
     stdoutMaxBytes: 256 * 1024,
   })
   const proc = await ctx.shell.execute(spec)
@@ -282,8 +342,8 @@ async function downloadModel(ctx, query, receipt) {
     if (!path) return failure('invalidOutput', 'The task did not produce a GLB file. Check the task output format in Tripo.')
     const model = resolve(canonicalRoot, path)
     const modelPath = `${directoryName}/${basename(model)}`
-    if (model !== join(directory, basename(model)) || !isTaskModelPath(modelPath, receipt.taskId)
-      || !(await lstat(model)).isFile() || await realpath(model) !== model) {
+    const verifiedRel = await verifyWorkspaceRegularFile(canonicalRoot, model)
+    if (verifiedRel !== modelPath || !isTaskModelPath(modelPath, receipt.taskId)) {
       return failure('invalidOutput', 'The downloaded model is not an allowed workspace file. Retry downloading this task ID.')
     }
     query.signal.throwIfAborted()

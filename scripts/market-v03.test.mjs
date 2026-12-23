@@ -19,7 +19,7 @@ import {
   signInOnHost,
   signOutHostTripoAccount,
 } from '../plugin/shell-env.js'
-import { extractCliError, formatTripoShellCommand } from '../plugin/task.js'
+import { atomicRenameWithRetry, extractCliError, formatTripoShellCommand, longCommandTimeoutMs, runTripo, verifyWorkspaceRegularFile } from '../plugin/task.js'
 import { findTextureSource } from '../plugin/versions.js'
 import { accountEndpoints, passthroughToolName, workspaceGlbPath, workspaceModelPath } from '../plugin/workspace.js'
 
@@ -853,4 +853,70 @@ test('Windows PowerShell & Electron Desktop bridge: & call operator, zero inline
   assert.match(errMsg, /ParserError: Unexpected token '-e'/)
   assert.match(errMsg, /tsk_\*\*\*\*3456/)
   assert.ok(!errMsg.includes('secret_key'))
+
+  // 5. Long 30-minute commands pass onExpiry: 'none' to bypass DSH's 10-minute maxTimeoutMs clamp
+  let resolvedSpec
+  await runTripo({
+    shell: {
+      resolve(spec) { resolvedSpec = spec; return spec },
+      async execute() { return { async result() { return { exitCode: 0, stdout: { text: '{"ok":true}' } } } } },
+    },
+  }, {
+    root: ws,
+    policy: { mode: 'workspace-write', workspaceRoot: ws },
+    session: { id: 's-long' },
+    signal: new AbortController().signal,
+    dshEnv: {},
+    timeoutMs: longCommandTimeoutMs,
+  }, ['make', '--model', 'tripo-p2', '-p', 'pbr=false', 'box'], undefined, true)
+  assert.equal(resolvedSpec.onExpiry, 'none')
+  assert.equal(resolvedSpec.timeoutMs, longCommandTimeoutMs)
+
+  // 6. verifyWorkspaceRegularFile accepts nested regular files and rejects file/dir symlinks and parent traversal
+  await mkdir(join(ws, 'tripo-out', 'starscream-2121a32d'), { recursive: true })
+  const goodGlb = join(ws, 'tripo-out', 'starscream-2121a32d', 'model.glb')
+  await writeFile(goodGlb, 'glTF')
+  assert.equal(await verifyWorkspaceRegularFile(ws, goodGlb), 'tripo-out/starscream-2121a32d/model.glb')
+  const { symlink } = await import('node:fs/promises')
+  const linkedDir = join(ws, 'tripo-out', 'linked-dir')
+  await symlink(join(ws, 'tripo-out', 'starscream-2121a32d'), linkedDir)
+  assert.equal(await verifyWorkspaceRegularFile(ws, join(linkedDir, 'model.glb')), null)
+
+  // 7. atomicRenameWithRetry recovers from transient Windows Defender EPERM lock
+  let renameAttempts = 0
+  await atomicRenameWithRetry('/tmp/a', '/tmp/b', 3, async () => {
+    renameAttempts += 1
+    if (renameAttempts < 3) throw Object.assign(new Error('EPERM'), { code: 'EPERM' })
+  })
+  assert.equal(renameAttempts, 3)
+
+  // 8. Unprivileged Windows (symlinkSync EPERM) resolves named --profile via TRIPO_DSH_HOST_CONFIG on real bundled CLI
+  const winHome = join(ws, 'win-host-home')
+  const winTmp = join(ws, 'win-sandbox-tmp')
+  await mkdir(join(winHome, '.tripo'), { recursive: true })
+  await mkdir(winTmp, { recursive: true })
+  await writeFile(join(winHome, '.tripo', 'config.json'), JSON.stringify({
+    active_profile: 'default',
+    profiles: { studio: { api_key: 'tsk_studio_named_profile_key_5678', region: 'cn' } },
+  }))
+  const preload = join(ws, 'deny-sym.mjs')
+  await writeFile(preload, `
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    fs.symlinkSync = () => { throw Object.assign(new Error('EPERM'), { code: 'EPERM' }) }
+    syncBuiltinESMExports()
+  `)
+  const profileB64 = Buffer.from(JSON.stringify(['--json', '--profile', 'studio', 'config', 'list'])).toString('base64url')
+  const { stdout: cfgOut } = await execFileAsync(process.execPath, ['--import', preload, SHIM_PATH, '--dsh-argv-b64', profileB64], {
+    cwd: ws,
+    env: {
+      PATH: process.env.PATH,
+      HOME: winHome,
+      USERPROFILE: winHome,
+      TMPDIR: winTmp,
+    },
+  })
+  const cfgParsed = JSON.parse(cfgOut.trim())
+  assert.equal(cfgParsed.active_profile, 'studio')
+  assert.equal(cfgParsed.config?.profiles?.studio?.region, 'cn')
 })

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+- Long-job & Windows cross-platform hardening: pass `onExpiry: 'none'` with a fused 30-minute `AbortSignal` on long `ctx.jobs` pipelines so DSH's 10-minute `maxTimeoutMs` clamp cannot prematurely terminate multi-step 3D jobs; normalize Windows drive-letter casing, 8.3 short paths, and drive-root (`D:\`) workspaces in symlink-safe GLB resolution; inject `TRIPO_DSH_HOST_CONFIG` when unprivileged Windows denies `symlinkSync` (`EPERM`) so named `--profile` lookups work without Developer Mode; and retry transient Windows Defender `EPERM`/`EACCES` locks on atomic JSON renames.
+
 ## 0.3.1
 
 - Windows PowerShell & Electron Desktop compatibility: replace inline `node -e` relay quoting in `runTripo()` with `cli-shim.js --dsh-argv-b64 <base64url>` and prepend PowerShell's `&` call operator (plus `''` single-quote escaping and `ELECTRON_RUN_AS_NODE=1`) so spaced executable paths like `DeepSeek Harness.exe` and prompts with quotes run cleanly under Windows PowerShell 5.1 and `pwsh`.

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
-import { inspectTask } from './task.js'
+import { atomicRenameWithRetry, inspectTask } from './task.js'
 import { isTaskId, isTaskProfile, taskRegions } from './workspace.js'
 
 export const batchToolName = 'tripo_batch'
@@ -36,7 +36,7 @@ export function batchLedger(query, batchId, directoryName = 'tripo-batches-v1') 
       const staging = join(directory, `receipt-${randomUUID()}.json`)
       try {
         await writeFile(staging, JSON.stringify(receipt), { flag: 'wx', mode: 0o600, flush: true })
-        await rename(staging, path)
+        await atomicRenameWithRetry(staging, path)
       } finally {
         await unlink(staging).catch(() => {})
       }

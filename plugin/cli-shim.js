@@ -101,6 +101,9 @@ function ensureSandboxedTripoHome() {
             absent = statErr?.code === 'ENOENT'
           }
           if (!absent) continue
+          if (!process.env.TRIPO_DSH_HOST_CONFIG && existsSync(hostConfig)) {
+            process.env.TRIPO_DSH_HOST_CONFIG = hostConfig
+          }
         }
       }
 

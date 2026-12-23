@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { readTaskRecoveryEntry } from './resume.js'
-import { createTripoQuery, inspectTask, resolveTripoProfile, runTripo, tripoAccountFingerprint } from './task.js'
+import { atomicRenameWithRetry, createTripoQuery, inspectTask, resolveTripoProfile, runTripo, tripoAccountFingerprint, verifyWorkspaceRegularFile } from './task.js'
 import {
   batchSubmitToolName, batchToolName, isRetargetPreset, isRetargetRigModel, isTaskId, latestTaskReceipt, parseTaskReceipt,
   passthroughToolName, readBatchReceipts, readPassthroughReceipts, readTaskReceipt, retargetPresets, rigBodyTypes,
@@ -93,7 +93,7 @@ async function editLedger(path, update) {
     const temporary = `${path}.${randomUUID()}.tmp`
     try {
       await writeFile(temporary, JSON.stringify(groups), { flag: 'wx', mode: 0o600, flush: true })
-      await rename(temporary, path)
+      await atomicRenameWithRetry(temporary, path)
     } finally {
       await unlink(temporary).catch(() => {})
     }
@@ -148,8 +148,8 @@ async function checkLocalPath(query, receipt) {
   const { modelPath, ...withoutPath } = receipt
   try {
     const root = await realpath(query.root)
-    const path = join(root, modelPath)
-    if ((await lstat(path)).isFile() && await realpath(path) === path) return receipt
+    const path = join(root, ...modelPath.split('/'))
+    if (await verifyWorkspaceRegularFile(root, path) === modelPath) return receipt
   } catch {
     // A removed, replaced or inaccessible file can be fetched again by its known task ID.
   }

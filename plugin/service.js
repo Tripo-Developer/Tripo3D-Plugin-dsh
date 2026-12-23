@@ -1,12 +1,12 @@
 // Public Cordis host service (`ctx.provide('tripo', service)`) and the unified
 // `tripo` CLI passthrough tool (with native approval + `ctx.jobs` background streaming).
 import { constants as fsConstants, readFileSync } from 'node:fs'
-import { copyFile, lstat, mkdir, readFile, realpath, unlink } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { copyFile, mkdir, readFile, realpath, unlink } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { startTripoCliJob } from './jobs.js'
 import { recordSubmittedTask } from './resume.js'
 import { signInOnHost, topUpUrlForRegion } from './shell-env.js'
-import { createTripoQuery, extractCliError, inspectTask, longCommandTimeoutMs, runTripo } from './task.js'
+import { createTripoQuery, extractCliError, inspectTask, longCommandTimeoutMs, runTripo, verifyWorkspaceRegularFile } from './task.js'
 import { isTaskId, isTaskModelPath, isTaskProfile, taskRegions } from './workspace.js'
 
 const MAX_ARGS = 128
@@ -351,30 +351,27 @@ async function resolveWorkspaceGlbPath(workspaceRoot, taskId, candidates) {
   for (const raw of candidates) {
     if (typeof raw !== 'string' || !raw.trim() || !/\.glb$/i.test(raw)) continue
     try {
-      const abs = isAbsolute(raw) ? resolve(raw) : resolve(canonicalRoot, raw)
-      if (!abs.startsWith(`${canonicalRoot}${sep}`)) continue
-      const st = await lstat(abs)
-      if (!st.isFile() || await realpath(abs) !== abs) continue
-      const rel = relative(canonicalRoot, abs).split(sep).join('/')
+      const candidate = isAbsolute(raw) ? resolve(raw) : resolve(canonicalRoot, raw)
+      const rel = await verifyWorkspaceRegularFile(canonicalRoot, candidate)
+      if (!rel) continue
       if (isTaskModelPath(rel, taskId)) return rel
       if (/^tripo-out\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+\.glb$/i.test(rel)) {
-        const metaPath = join(dirname(abs), 'task.json')
-        const metaStat = await lstat(metaPath)
-        if (!metaStat.isFile() || await realpath(metaPath) !== metaPath) continue
+        const verifiedAbs = join(canonicalRoot, ...rel.split('/'))
+        const metaPath = join(dirname(verifiedAbs), 'task.json')
+        if (!await verifyWorkspaceRegularFile(canonicalRoot, metaPath)) continue
         const meta = JSON.parse(await readFile(metaPath, 'utf8'))
         if (typeof meta?.task_id !== 'string' || meta.task_id.toLowerCase() !== taskId.toLowerCase()) continue
 
-        const slug = basename(dirname(abs))
-        const file = basename(abs)
+        const slug = basename(dirname(verifiedAbs))
+        const file = basename(verifiedAbs)
         const bridgedDir = join(canonicalRoot, 'tripo-out', `${slug}-${id8}`)
         const bridgedAbs = join(bridgedDir, file)
         const bridgedRel = `tripo-out/${slug}-${id8}/${file}`
         if (!isTaskModelPath(bridgedRel, taskId)) continue
         await mkdir(bridgedDir, { recursive: true })
-        if (await realpath(bridgedDir) !== bridgedDir) continue
         await unlink(bridgedAbs).catch(() => {})
-        await copyFile(abs, bridgedAbs, fsConstants.COPYFILE_EXCL)
-        if (await realpath(bridgedAbs) !== bridgedAbs) continue
+        await copyFile(verifiedAbs, bridgedAbs, fsConstants.COPYFILE_EXCL)
+        if (await verifyWorkspaceRegularFile(canonicalRoot, bridgedAbs) !== bridgedRel) continue
         return bridgedRel
       }
     } catch {}
