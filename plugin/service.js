@@ -50,7 +50,7 @@ export function createTripoService(ctx) {
     const { result, data } = await runTripo(ctx, query, args, profile, true)
     if (allowDryRunValidation && data?.dry_run === true) return data
     if (result.exitCode !== 0) {
-      throw new Error(extractCliError(data, `The Tripo CLI could not run: ${args[0]}`))
+      throw new Error(extractCliError(data, `The Tripo CLI could not run: ${args[0]}`, result?.stderr?.text))
     }
     return data
   }
@@ -578,7 +578,7 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
       return normalizeCliData(data)
     }
     if (result.exitCode !== 0) {
-      throw new Error(extractCliError(data, `The Tripo CLI exited ${result.exitCode} for "${display}".`))
+      throw new Error(extractCliError(data, `The Tripo CLI exited ${result.exitCode} for "${display}".`, result?.stderr?.text))
     }
     if (argv[0] === 'task' && argv.includes('--download') && collectSubmittedTaskId(data)) {
       const whoami = await runTripo(ctx, query, ['whoami'], activeProfile, true).catch(() => null)
@@ -619,7 +619,7 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
         : [...argv, '--dry-run', '--yes', '--quiet', '--no-open']
       const dry = await runTripo(ctx, query, dryArgs, activeProfile, true)
       if (dry.result.exitCode !== 0 || dry.data?.valid === false) {
-        throw new Error(extractCliError(dry.data, `Tripo CLI preflight rejected "${display}" (0 credits spent).`))
+        throw new Error(extractCliError(dry.data, `Tripo CLI preflight rejected "${display}" (0 credits spent).`, dry.result?.stderr?.text))
       }
       if (typeof dry.data?.generation_credits_estimate === 'number') {
         resolvedEstimate = dry.data.generation_credits_estimate
@@ -724,7 +724,7 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
   const runQuery = kind.long ? { ...query, timeoutMs: longCommandTimeoutMs } : query
   const { result, data } = await runTripo(ctx, runQuery, execArgv, activeProfile, true)
   if (result.exitCode !== 0) {
-    throw new Error(extractCliError(data, `The Tripo CLI exited ${result.exitCode} for "${display}".`))
+    throw new Error(extractCliError(data, `The Tripo CLI exited ${result.exitCode} for "${display}".`, result?.stderr?.text))
   }
   const receipts = await recordIfSubmitted(data)
   const normalized = normalizeCliData(data)

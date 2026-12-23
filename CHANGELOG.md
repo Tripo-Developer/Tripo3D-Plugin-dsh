@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- Windows PowerShell & Electron Desktop compatibility: replace inline `node -e` relay quoting in `runTripo()` with `cli-shim.js --dsh-argv-b64 <base64url>` and prepend PowerShell's `&` call operator (plus `''` single-quote escaping and `ELECTRON_RUN_AS_NODE=1`) so spaced executable paths like `DeepSeek Harness.exe` and prompts with quotes run cleanly under Windows PowerShell 5.1 and `pwsh`.
+- Diagnostic preservation: surface secret-redacted `stderr` tails in `extractCliError()` whenever a CLI or shell subprocess exits non-zero without structured JSON on `stdout`.
+
 ## 0.3.0
 
 - Marketplace zero-dependency packaging: bundle `tripo-cli` (`0.11.6`) and `@deepseek-ai/schemastery` into `plugin/dist/`, remove `dependencies` from `plugin/package.json`, add bilingual `docs/detail.{zh,en}.md` (`meta.detail`), and disclose regional Tripo cloud data handling plus VAST/Tripo credit billing in `meta.description`.

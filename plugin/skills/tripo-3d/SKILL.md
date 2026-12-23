@@ -42,9 +42,10 @@ not change the region, the confirmation rules or the stdout output.
 
 In DSH the CLI ships with this plugin, so install nothing: the native `tripo`,
 `tripo_sign_in`, and `tripo_task` tools (plus `$DSH_TRIPO_CLI` in shell env with
-temporary `TRIPO_HOME` isolation) run the bundled entry for you, and a
-`workspace-write` sandbox would block both `npm install -g` and the `~/.tripo`
-write that raw `tripo login` needs. Outside DSH,
+temporary `TRIPO_HOME` isolation — POSIX `"$DSH_TRIPO_NODE" "$DSH_TRIPO_CLI" <args>`,
+PowerShell `& $env:DSH_TRIPO_NODE $env:DSH_TRIPO_CLI <args>`) run the bundled entry
+for you, and a `workspace-write` sandbox would block both `npm install -g` and the
+`~/.tripo` write that raw `tripo login` needs. Outside DSH,
 first run `tripo --version` and `npm view tripo-cli version`; continue only if
 they match. If missing or older, stop and ask the user before installing. With
 their consent run `npm install -g tripo-cli@latest`, then recheck the version; do

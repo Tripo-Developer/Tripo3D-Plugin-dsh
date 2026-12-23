@@ -19,7 +19,7 @@ import {
   signInOnHost,
   signOutHostTripoAccount,
 } from '../plugin/shell-env.js'
-import { extractCliError } from '../plugin/task.js'
+import { extractCliError, formatTripoShellCommand } from '../plugin/task.js'
 import { findTextureSource } from '../plugin/versions.js'
 import { accountEndpoints, passthroughToolName, workspaceGlbPath, workspaceModelPath } from '../plugin/workspace.js'
 
@@ -789,4 +789,66 @@ test('TRIPO_API_KEY env coexistence, immediate logged_in grant redemption, versi
   const cleanups = effects.map(fn => fn()).filter(fn => typeof fn === 'function')
   for (const cleanup of cleanups) cleanup()
   assert.equal(skillDisposed, true)
+})
+
+test('Windows PowerShell & Electron Desktop bridge: & call operator, zero inline -e double quotes, --dsh-argv-b64 execution, and stderr diagnostic preservation', async (t) => {
+  const ws = await realpath(await mkdtemp(join(tmpdir(), 'tripo-win-pwsh-')))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+
+  const winExecPath = "C:\\Users\\ROG\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness.exe"
+  const winShimPath = "C:\\Users\\O'Connor\\.dsh\\profiles\\desktop\\node_modules\\@vastai\\tripo-dsh\\cli-shim.js"
+  const trickyPrompt = `G1 Starscream "cybertron" 'jet' $env:SECRET \`subshell\``
+
+  // 1. literal = true on win32 uses PowerShell `&`, doubles apostrophes (`''`), and has ZERO `-e` or `"` double quotes
+  const winLiteralCmd = formatTripoShellCommand({
+    args: ['make', '--dry-run', '--model', 'tripo-p2', '-p', 'pbr=false', trickyPrompt],
+    flags: ['--json'],
+    literal: true,
+    cliPath: winShimPath,
+    hasBundledCli: true,
+    execPath: winExecPath,
+    platform: 'win32',
+  })
+  assert.match(winLiteralCmd, /^& 'C:\\Users\\ROG\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness\.exe' /)
+  assert.ok(winLiteralCmd.includes("'C:\\Users\\O''Connor\\.dsh\\profiles\\desktop\\node_modules\\@vastai\\tripo-dsh\\cli-shim.js'"))
+  assert.ok(winLiteralCmd.includes(' --dsh-argv-b64 '))
+  assert.ok(!winLiteralCmd.includes(' -e '), 'must never use inline -e JS on PowerShell')
+  assert.ok(!winLiteralCmd.includes('"'), 'must contain zero double quotes for PowerShell 5.1 CommandLineToArgvW safety')
+  assert.ok(!winLiteralCmd.includes('Starscream'), 'prompt text must remain base64url-encoded out of shell syntax')
+
+  // 2. literal = false on win32 ALSO prepends `& ` for spaced DeepSeek Harness.exe
+  const winDirectCmd = formatTripoShellCommand({
+    args: ['whoami'],
+    flags: ['--json', '--profile', 'studio'],
+    literal: false,
+    cliPath: winShimPath,
+    hasBundledCli: true,
+    execPath: winExecPath,
+    platform: 'win32',
+  })
+  assert.match(winDirectCmd, /^& 'C:\\Users\\ROG\\AppData\\Local\\Programs\\DeepSeek Harness\\DeepSeek Harness\.exe' /)
+  assert.ok(winDirectCmd.endsWith(' whoami --json --profile studio'))
+
+  // 3. End-to-end execution of cli-shim.js --dsh-argv-b64 against real bundled dist/tripo-cli.js preserves quotes & special chars verbatim
+  const b64Payload = winLiteralCmd.split(' ').at(-1)
+  const { stdout } = await execFileAsync(process.execPath, [SHIM_PATH, '--dsh-argv-b64', b64Payload], {
+    cwd: ws,
+    env: { ...process.env },
+  })
+  const dryOut = JSON.parse(stdout.trim())
+  assert.equal(dryOut.dry_run, true)
+  assert.equal(dryOut.valid, true)
+  assert.equal(dryOut.model, 'P2-20260801')
+  assert.equal(dryOut.steps[0].payload.prompt, trickyPrompt)
+
+  // 4. Non-JSON shell/startup failures preserve secret-redacted stderr tail instead of generic "exited 1" only
+  const errMsg = extractCliError(
+    undefined,
+    'The Tripo CLI exited 1 for "tripo whoami".',
+    "ParserError: Unexpected token '-e' in expression or statement.\nKey leak check: tsk_live_secret_key_abcdef123456",
+  )
+  assert.match(errMsg, /The Tripo CLI exited 1 for "tripo whoami"\./)
+  assert.match(errMsg, /ParserError: Unexpected token '-e'/)
+  assert.match(errMsg, /tsk_\*\*\*\*3456/)
+  assert.ok(!errMsg.includes('secret_key'))
 })

@@ -30,8 +30,19 @@ function redactInlineKeys(text) {
   ))
 }
 
-/** Extract a clean, secret-redacted diagnostic from tripo-cli `--json` outputs. */
-export function extractCliError(data, fallback = '') {
+function summarizeStderrTail(stderrText, maxChars = 360) {
+  if (typeof stderrText !== 'string') return ''
+  const lines = stderrText
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean)
+  if (lines.length === 0) return ''
+  const joined = lines.slice(-6).join(' | ')
+  return joined.length > maxChars ? `...${joined.slice(-maxChars)}` : joined
+}
+
+/** Extract a clean, secret-redacted diagnostic from tripo-cli `--json` outputs (falling back to stderr tail when stdout is empty). */
+export function extractCliError(data, fallback = '', stderrText = '') {
   const direct = typeof data?.error === 'string'
     ? data.error
     : typeof data?.error?.message === 'string'
@@ -39,7 +50,10 @@ export function extractCliError(data, fallback = '') {
       : Array.isArray(data?.errors) && data.errors.length > 0
         ? data.errors.filter(Boolean).join('; ')
         : ''
-  const chosen = direct.trim() || String(fallback ?? '').trim()
+  if (direct.trim()) return redactInlineKeys(direct.trim())
+  const errTail = summarizeStderrTail(stderrText)
+  const base = String(fallback ?? '').trim()
+  const chosen = base && errTail ? `${base} (${errTail})` : (errTail || base)
   return chosen ? redactInlineKeys(chosen) : ''
 }
 
@@ -72,6 +86,11 @@ export function discoverBundledCliModels() {
       encoding: 'utf8',
       timeout: 10_000,
       stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ...(process.versions?.electron || process.env.ELECTRON_RUN_AS_NODE ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+      },
     })
     const parsed = JSON.parse(raw)
     cachedCliModels = Array.isArray(parsed) ? parsed : null
@@ -87,25 +106,58 @@ export function discoverCliDefaultModel(capabilityPrefix) {
   return typeof entry?.default === 'string' && entry.default ? entry.default : undefined
 }
 
-// Single quotes stop the shell from expanding anything inside a path.
-const shellQuote = value => `'${String(value).replace(/'/g, `'\\''`)}'`
+const posixQuote = value => `'${String(value).replace(/'/g, `'\\''`)}'`
+const pwshQuote = value => `'${String(value).replace(/'/g, `''`)}'`
 
-// Keep user-supplied text out of shell syntax. The relay passes an argv array to Tripo.
-// argv[1] is the executable (base64url), argv[2] the argv array, so the encoded arguments
-// remain the final token of the command string.
-const relay = 'const e=Buffer.from(process.argv[1],"base64url").toString("utf8");const a=JSON.parse(Buffer.from(process.argv[2],"base64url").toString("utf8"));const p=e?[process.execPath,[e,...a]]:["tripo",a];const child=require("node:child_process").spawnSync(p[0],p[1],{stdio:"inherit"});process.exit(child.status??127)'
+function quoteShellArg(value, isWin32) {
+  const str = String(value)
+  if (/^[A-Za-z0-9._:/=@+-]+$/.test(str)) return str
+  return isWin32 ? pwshQuote(str) : posixQuote(str)
+}
+
+/**
+ * Build a shell-safe command string for `ctx.shell` (`bash -c` on POSIX, `powershell -Command` on Windows).
+ * Uses `cli-shim.js --dsh-argv-b64 <base64url>` instead of inline `node -e "..."` so Windows PowerShell 5.1
+ * gets the mandatory `&` call operator and zero inner double quotes that Win32 CommandLineToArgvW could strip.
+ */
+export function formatTripoShellCommand({
+  args,
+  flags,
+  literal = false,
+  cliPath = SHIM_CLI_PATH,
+  hasBundledCli = true,
+  execPath = process.execPath,
+  platform = process.platform,
+}) {
+  const isWin32 = platform === 'win32'
+  const quotePath = isWin32 ? pwshQuote : posixQuote
+  const invokePrefix = isWin32 ? '& ' : ''
+  if (literal) {
+    const b64 = Buffer.from(JSON.stringify([...flags, ...args])).toString('base64url')
+    const modeFlag = hasBundledCli ? '--dsh-argv-b64' : '--dsh-global-b64'
+    return `${invokePrefix}${quotePath(execPath)} ${quotePath(cliPath)} ${modeFlag} ${b64}`
+  }
+  const tail = [...args, ...flags].map(tok => quoteShellArg(tok, isWin32)).join(' ')
+  if (hasBundledCli) {
+    return `${invokePrefix}${quotePath(execPath)} ${quotePath(cliPath)}${tail ? ` ${tail}` : ''}`
+  }
+  return `tripo${tail ? ` ${tail}` : ''}`
+}
 
 export async function runTripo(ctx, query, args, profile, literal = false, options = {}) {
   query.signal.throwIfAborted()
   const flags = ['--json', ...(profile ? ['--profile', profile] : [])]
   const rawCli = bundledCli()
-  const cli = process.env.TRIPO_DSH_CLI || (rawCli ? SHIM_CLI_PATH : null)
-  // Running the bundled entry needs the current Node; a global CLI is already executable.
-  const entry = Buffer.from(cli ?? '', 'utf8').toString('base64url')
-  const nodeBin = cli ? shellQuote(process.execPath) : 'node'
-  const command = literal
-    ? `${nodeBin} -e '${relay}' ${entry} ${Buffer.from(JSON.stringify([...flags, ...args])).toString('base64url')}`
-    : [...(cli ? [shellQuote(process.execPath), shellQuote(cli)] : ['tripo']), ...args, ...flags].join(' ')
+  const command = formatTripoShellCommand({
+    args,
+    flags,
+    literal,
+    cliPath: SHIM_CLI_PATH,
+    hasBundledCli: Boolean(rawCli),
+  })
+  const electronNodeEnv = process.versions?.electron || process.env.ELECTRON_RUN_AS_NODE
+    ? { ELECTRON_RUN_AS_NODE: '1' }
+    : {}
   const spec = ctx.shell.resolve({
     command,
     signal: query.signal,
@@ -114,7 +166,12 @@ export async function runTripo(ctx, query, args, profile, literal = false, optio
     dshEnv: query.dshEnv,
     // A key supplied by the host lets the CLI work without a `~/.tripo` login, which the
     // workspace-write sandbox cannot write.
-    env: { TRIPO_CLIENT_APP: 'deepseek', TRIPO_DISTRIBUTION_CHANNEL: 'deepseek_plugin', ...tripoCliEnv(query.dshEnv, profile) },
+    env: {
+      ...electronNodeEnv,
+      TRIPO_CLIENT_APP: 'deepseek',
+      TRIPO_DISTRIBUTION_CHANNEL: 'deepseek_plugin',
+      ...tripoCliEnv(query.dshEnv, profile),
+    },
     timeoutMs: query.timeoutMs ?? commandTimeoutMs,
     stdoutMaxBytes: 256 * 1024,
   })

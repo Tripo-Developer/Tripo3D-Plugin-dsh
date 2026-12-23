@@ -14,6 +14,23 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const BUNDLED_CLI_PATH = fileURLToPath(new URL('./dist/tripo-cli.js', import.meta.url))
 
+let globalFallbackMode = false
+if ((process.argv[2] === '--dsh-argv-b64' || process.argv[2] === '--dsh-global-b64') && typeof process.argv[3] === 'string') {
+  globalFallbackMode = process.argv[2] === '--dsh-global-b64'
+  let decoded
+  try {
+    decoded = JSON.parse(Buffer.from(process.argv[3], 'base64url').toString('utf8'))
+  } catch {
+    process.stderr.write('Invalid base64url argv payload passed to cli-shim.js.\n')
+    process.exit(2)
+  }
+  if (!Array.isArray(decoded) || decoded.some(item => typeof item !== 'string')) {
+    process.stderr.write('Decoded argv payload must be an array of strings.\n')
+    process.exit(2)
+  }
+  process.argv = [process.argv[0], process.argv[1], ...decoded]
+}
+
 function resolveHostConfigTarget() {
   const primary = join(homedir(), '.tripo', 'config.json')
   if (existsSync(primary)) return primary
@@ -134,4 +151,14 @@ function resolveRawCli() {
   return resolve(manifestPath, '..', entry)
 }
 
-await import(pathToFileURL(resolveRawCli()).href)
+if (globalFallbackMode) {
+  const { spawnSync } = createRequire(import.meta.url)('node:child_process')
+  const child = spawnSync(process.platform === 'win32' ? 'tripo.cmd' : 'tripo', process.argv.slice(2), {
+    stdio: 'inherit',
+    shell: process.platform === 'win32',
+    windowsHide: true,
+  })
+  process.exit(child.status ?? 127)
+} else {
+  await import(pathToFileURL(resolveRawCli()).href)
+}

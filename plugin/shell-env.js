@@ -29,7 +29,7 @@ const SOURCE_KEY = 'DSH_TRIPO_KEY_SOURCE'
 const SHIM_PATH = fileURLToPath(new URL('./cli-shim.js', import.meta.url))
 
 export const tripoShellVariables = {
-  [CLI_KEY]: { description: 'The Tripo CLI entry shipped with this plugin (run with "$DSH_TRIPO_NODE" "$DSH_TRIPO_CLI" <command>).' },
+  [CLI_KEY]: { description: 'The Tripo CLI entry shipped with this plugin (POSIX: "$DSH_TRIPO_NODE" "$DSH_TRIPO_CLI" <command>; PowerShell: & $env:DSH_TRIPO_NODE $env:DSH_TRIPO_CLI <command>).' },
   [NODE_KEY]: { description: 'Node.js executable that runs DSH_TRIPO_CLI.' },
   [KEY_KEY]: { description: 'Active Tripo API key supplied by the host session; read automatically by DSH_TRIPO_CLI. Never print it.' },
   [REGION_KEY]: { description: 'Active Tripo region for the current session: cn or ov.' },
@@ -234,6 +234,7 @@ function hostCleanEnv(extraEnv = {}) {
     if (upper === 'TRIPO_API_KEY' || upper === 'TRIPO_REGION' || upper === 'TRIPO_PROFILE' || upper.startsWith('DSH_TRIPO_') || v === undefined) continue
     env[k] = v
   }
+  if (process.versions?.electron || process.env.ELECTRON_RUN_AS_NODE) env.ELECTRON_RUN_AS_NODE = '1'
   env.TRIPO_CLIENT_APP = 'deepseek'
   env.TRIPO_DISTRIBUTION_CHANNEL = 'deepseek_plugin'
   Object.assign(env, extraEnv)
@@ -252,6 +253,7 @@ function runHostCli(cliPath, args, timeoutMs = 30_000, { background = false, ext
       env: hostCleanEnv(extraEnv),
       stdio: background ? 'ignore' : ['ignore', 'pipe', 'pipe'],
       detached: false,
+      windowsHide: true,
     })
     activeHostChildren.add(child)
     if (background) child.unref?.()
@@ -346,7 +348,7 @@ export async function signInOnHost({ region, profile: rawProfile, runner, signal
     }
   }
   if (started.exitCode !== 0 || typeof payload.verification_url !== 'string' || !payload.verification_url.startsWith('https://')) {
-    throw new Error(extractCliError(payload, 'Tripo CLI could not start browser device sign-in.'))
+    throw new Error(extractCliError(payload, 'Tripo CLI could not start browser device sign-in.', started?.stderr))
   }
   const expiresIn = typeof payload.expires_in === 'number' && payload.expires_in > 0 ? payload.expires_in : 600
   const view = {
@@ -430,7 +432,7 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
       ...(cred.profile ? { profile: cred.profile } : {}),
       maskedKey: maskTripoApiKey(cred.key),
       topUpUrl: topUpUrlForRegion(probeRegion ?? 'ov'),
-      error: extractCliError(data, 'Stored Tripo credentials could not be verified.'),
+      error: extractCliError(data, 'Stored Tripo credentials could not be verified.', res?.stderr),
       ...(pending ? { pendingLogin: pending } : {}),
     }
   } catch (err) {
@@ -481,7 +483,7 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
   })
   const data = verify?.data ?? {}
   if (verify.exitCode !== 0 || !taskRegions.includes(data.region) || !Number.isFinite(data.balance)) {
-    throw new Error(extractCliError(data, 'Authentication failed: invalid API key or wrong site region.'))
+    throw new Error(extractCliError(data, 'Authentication failed: invalid API key or wrong site region.', verify?.stderr))
   }
 
   let existing = {}

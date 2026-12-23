@@ -130,7 +130,7 @@ export async function startTripoCliJob(ctx, query, { argv, display, profile, lab
             })
             if (pendingObservers.length) await Promise.allSettled(pendingObservers)
             if (result.exitCode !== 0) {
-              const errDetail = extractCliError(data, result?.stdout?.text?.trim() || `Tripo CLI exited ${result.exitCode}`)
+              const errDetail = extractCliError(data, result?.stdout?.text?.trim() || `Tripo CLI exited ${result.exitCode}`, result?.stderr?.text)
               return { status: 'failed', detail: shortLabel(errDetail, 240) }
             }
             if (typeof onCompleted === 'function') {
