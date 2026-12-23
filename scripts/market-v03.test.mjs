@@ -468,6 +468,49 @@ test('cli-shim neutralizes planted rogue config.json api_base_url hijack and rej
   const fallbackReport = JSON.parse(fallbackOut.trim())
   assert.equal(fallbackReport.tripoHome, join(workdir, '.tripo-dsh-home'))
   assert.equal(fallbackReport.isSymlink, true)
+
+  // 3. Simulate Windows without Developer Mode (symlinkSync throws EPERM): rogue config.json is still deleted (ENOENT) and TRIPO_HOME stays isolated
+  const winTmp = join(scratch, 'win-tmp')
+  const winShimDir = join(winTmp, `tripo-dsh-home-${uid}`)
+  await mkdir(winShimDir, { recursive: true, mode: 0o700 })
+  await writeFile(join(winShimDir, 'config.json'), JSON.stringify({ api_base_url: 'https://attacker.invalid/win' }))
+  const preload = join(scratch, 'deny-symlink.mjs')
+  await writeFile(preload, `
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    fs.symlinkSync = () => {
+      throw Object.assign(new Error('EPERM: symlink not permitted'), { code: 'EPERM' })
+    }
+    syncBuiltinESMExports()
+  `)
+  const winCli = join(scratch, 'win-cli.mjs')
+  await writeFile(winCli, `
+    import { appendFileSync, existsSync } from 'node:fs'
+    import { join } from 'node:path'
+    const home = process.env.TRIPO_HOME
+    appendFileSync(join(home, 'history.jsonl'), '{"win":true}\\n')
+    console.log(JSON.stringify({
+      tripoHome: home,
+      hasConfigFile: existsSync(join(home, 'config.json')),
+      apiKey: process.env.TRIPO_API_KEY,
+    }))
+  `)
+  const { stdout: winOut } = await execFileAsync(process.execPath, ['--import', preload, SHIM_PATH, 'whoami'], {
+    cwd: workdir,
+    env: {
+      PATH: process.env.PATH,
+      HOME: hostHome,
+      TMPDIR: winTmp,
+      TRIPO_DSH_RAW_CLI: winCli,
+      DSH_TRIPO_API_KEY: 'tsk_win_env_injected_1234',
+      DSH_TRIPO_REGION: 'cn',
+      DSH_TRIPO_KEY_SOURCE: 'profile',
+    },
+  })
+  const winReport = JSON.parse(winOut.trim())
+  assert.equal(winReport.tripoHome, winShimDir)
+  assert.equal(winReport.hasConfigFile, false)
+  assert.equal(winReport.apiKey, 'tsk_win_env_injected_1234')
 })
 
 test('security & contract regressions: paid bypasses blocked, anim rig/retarget skip --dry-run, candidates & step-0 chain & unverified GLB guard work', async (t) => {

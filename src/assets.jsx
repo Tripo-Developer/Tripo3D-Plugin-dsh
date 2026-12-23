@@ -18,8 +18,23 @@ async function readAssets(events, getResume, sessionId, rowTime, beforeSeq, thro
   }
   const resume = beforeSeq === undefined && typeof getResume === 'function' ? getResume() : undefined
   if (typeof resume === 'function') {
-    const recovered = await resume(sessionId, signal).catch(() => null)
+    let recovered = await resume(sessionId, signal).catch(() => null)
     signal.throwIfAborted()
+    if (recovered?.ok && recovered.value?.polling && (!Array.isArray(recovered.value.tasks) || recovered.value.tasks.length === 0)) {
+      await new Promise((resolveDelay, rejectDelay) => {
+        const onAbort = () => {
+          clearTimeout(timer)
+          rejectDelay(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort)
+          resolveDelay()
+        }, 120)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+      recovered = await resume(sessionId, signal).catch(() => null)
+      signal.throwIfAborted()
+    }
     if (recovered?.ok && Array.isArray(recovered.value?.tasks)) {
       for (const receipt of recovered.value.tasks) {
         const key = taskRecoveryKey(receipt)

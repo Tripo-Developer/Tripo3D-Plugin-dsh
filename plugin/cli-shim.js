@@ -5,7 +5,7 @@
 // workspace-write sandbox never need ~/.tripo write access or an upstream CLI change.
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync,
-  symlinkSync, unlinkSync, writeFileSync,
+  rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
@@ -60,6 +60,8 @@ function ensureSandboxedTripoHome() {
         const linkStat = lstatSync(link)
         if (linkStat.isSymbolicLink() && readlinkSync(link) === hostConfig) {
           validLink = true
+        } else if (linkStat.isDirectory() && !linkStat.isSymbolicLink()) {
+          rmSync(link, { recursive: true, force: true })
         } else {
           unlinkSync(link)
         }
@@ -67,9 +69,22 @@ function ensureSandboxedTripoHome() {
         if (err?.code !== 'ENOENT') continue
       }
       if (!validLink) {
-        symlinkSync(hostConfig, link)
-        const checkStat = lstatSync(link)
-        if (!checkStat.isSymbolicLink() || readlinkSync(link) !== hostConfig) continue
+        try {
+          symlinkSync(hostConfig, link)
+          const checkStat = lstatSync(link)
+          if (!checkStat.isSymbolicLink() || readlinkSync(link) !== hostConfig) continue
+        } catch (symErr) {
+          // Unprivileged Windows hosts without Developer Mode reject file symlinks with EPERM/ENOSYS.
+          // Proceed only after confirming config.json is strictly ENOENT (preventing api_base_url hijack).
+          if (symErr?.code !== 'EPERM' && symErr?.code !== 'ENOSYS') continue
+          let absent = false
+          try {
+            lstatSync(link)
+          } catch (statErr) {
+            absent = statErr?.code === 'ENOENT'
+          }
+          if (!absent) continue
+        }
       }
 
       process.env.TRIPO_HOME = dir
