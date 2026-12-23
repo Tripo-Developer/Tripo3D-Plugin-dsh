@@ -1,5 +1,6 @@
 export const demoToolName = 'tripo_workspace_demo'
 export const demoTaskIds = ['demo-mesh-a', 'demo-mesh-b']
+export const passthroughToolName = 'tripo'
 export const taskToolName = 'tripo_task'
 export const estimateToolName = 'tripo_estimate'
 export const submitToolName = 'tripo_submit'
@@ -24,8 +25,12 @@ export function isTaskProfile(value) {
 }
 
 export function isTaskModelPath(path, taskId) {
-  return typeof path === 'string' && path.trim() === path && path.startsWith(`tripo-task-${taskId.slice(0, 8).toLowerCase()}-`)
-    && /^tripo-task-[a-f0-9]{8}-[A-Za-z0-9]{6}\/[A-Za-z0-9_.-]+\.glb$/i.test(path)
+  if (typeof path !== 'string' || path.trim() !== path || path.includes('..') || !isTaskId(taskId)) return false
+  const id8 = taskId.slice(0, 8).toLowerCase()
+  if (path.startsWith(`tripo-task-${id8}-`) && /^tripo-task-[a-f0-9]{8}-[A-Za-z0-9]{6}\/[A-Za-z0-9_.-]+\.glb$/i.test(path)) {
+    return true
+  }
+  return new RegExp(`^tripo-out\\/[A-Za-z0-9][A-Za-z0-9_.-]*-${id8}\\/[A-Za-z0-9_.-]+\\.glb$`, 'i').test(path)
 }
 
 export function readTaskReceipt(content) {
@@ -80,6 +85,82 @@ export const taskRecoveryEndpoint = {
 }
 
 export const textureRemotePackage = '@vastai/tripo-dsh-retexture'
+export const accountRemotePackage = '@vastai/tripo-dsh-account'
+export const previewModelExtensions = Object.freeze(['glb', 'fbx', 'obj', 'stl'])
+
+function validatePendingLogin(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('Invalid pending Tripo sign-in.')
+  if (value.status !== 'waiting_for_approval' || !taskRegions.includes(value.region)
+    || (value.profile !== undefined && !isTaskProfile(value.profile))
+    || typeof value.verification_url !== 'string' || !value.verification_url.startsWith('https://')
+    || typeof value.user_code !== 'string'
+    || !Number.isFinite(value.expires_in) || value.expires_in <= 0) {
+    throw new TypeError('Invalid pending Tripo sign-in payload.')
+  }
+  return value
+}
+
+const accountStatusCodec = recoveryCodec('AccountStatus', value => {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.connected !== 'boolean'
+    || (value.region !== undefined && !taskRegions.includes(value.region))
+    || (value.source !== undefined && !['env', 'profile'].includes(value.source))
+    || (value.profile !== undefined && !isTaskProfile(value.profile))
+    || (value.maskedKey !== undefined && (typeof value.maskedKey !== 'string' || /^tsk_[A-Za-z0-9_-]{12,}$/.test(value.maskedKey)))
+    || (value.balance !== undefined && !Number.isFinite(value.balance))
+    || (value.frozen !== undefined && !Number.isFinite(value.frozen))
+    || typeof value.topUpUrl !== 'string' || !value.topUpUrl.startsWith('https://')
+    || (value.error !== undefined && typeof value.error !== 'string')
+    || (value.pendingLogin !== undefined && !validatePendingLogin(value.pendingLogin))) {
+    throw new TypeError('Invalid Tripo account status.')
+  }
+  return value
+})
+
+function accountEndpoint(method, inputCodec, resultCodec) {
+  const namespace = 'tripoAccount'
+  return {
+    id: `${accountRemotePackage}#${namespace}/${method}`,
+    service: namespace,
+    namespace,
+    method,
+    invocation: { kind: 'direct' },
+    parameters: [{ name: 'input', wire: 'input', source: 'json', codec: inputCodec }],
+    cancellation: { parameter: 'signal' },
+    result: resultCodec,
+  }
+}
+
+export const accountEndpoints = [
+  accountEndpoint('status', recoveryCodec('AccountStatusInput', value => {
+    const obj = value ?? {}
+    if (typeof obj !== 'object' || Array.isArray(obj)) throw new TypeError('Invalid account query.')
+    if (obj.region !== undefined && !taskRegions.includes(obj.region)) throw new TypeError('Invalid Tripo region.')
+    if (obj.profile !== undefined && !isTaskProfile(obj.profile)) throw new TypeError('Invalid Tripo profile.')
+    return obj
+  }), accountStatusCodec),
+  accountEndpoint('signIn', recoveryCodec('AccountSignInInput', value => {
+    const obj = value ?? {}
+    if (typeof obj !== 'object' || Array.isArray(obj)) throw new TypeError('Invalid sign-in input.')
+    if (obj.region !== undefined && !taskRegions.includes(obj.region)) throw new TypeError('Invalid Tripo region.')
+    if (obj.profile !== undefined && !isTaskProfile(obj.profile)) throw new TypeError('Invalid Tripo profile.')
+    return obj
+  }), recoveryCodec('AccountSignInResult', validatePendingLogin)),
+  accountEndpoint('saveKey', recoveryCodec('AccountSaveKeyInput', value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+      || !taskRegions.includes(value.region)
+      || typeof value.apiKey !== 'string' || !value.apiKey.trim()
+      || (value.profile !== undefined && !isTaskProfile(value.profile))) {
+      throw new TypeError('Choose a Tripo site region and enter a valid tsk_ API key.')
+    }
+    return value
+  }), accountStatusCodec),
+  accountEndpoint('signOut', recoveryCodec('AccountSignOutInput', value => {
+    const obj = value ?? {}
+    if (typeof obj !== 'object' || Array.isArray(obj)) throw new TypeError('Invalid sign-out input.')
+    if (obj.profile !== undefined && !isTaskProfile(obj.profile)) throw new TypeError('Invalid Tripo profile.')
+    return obj
+  }), accountStatusCodec),
+]
 export const rigBodyTypes = Object.freeze(['biped', 'quadruped', 'hexapod', 'octopod', 'avian', 'serpentine', 'aquatic', 'others'])
 export const retargetPresets = Object.freeze({
   biped: Object.freeze(['idle', 'walk', 'run', 'dive', 'climb', 'jump', 'slash', 'shoot', 'hurt', 'fall', 'turn'].map(name => `preset:${name}`)),
@@ -215,6 +296,20 @@ export function readBatchReceipts(content) {
   }
 }
 
+export function readPassthroughReceipts(content) {
+  const text = content?.find((entry) => entry.type === 'text')?.text
+  if (typeof text !== 'string') return []
+  try {
+    const parsed = JSON.parse(text)
+    const direct = parseTaskReceipt(parsed)
+    if (direct) return [direct]
+    const list = Array.isArray(parsed?.receipts) ? parsed.receipts : []
+    return list.map(parseTaskReceipt).filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
 export function readAssetHistory(records) {
   const calls = new Map()
   const assets = new Map()
@@ -226,6 +321,7 @@ export function readAssetHistory(records) {
       if (message.isError) continue
       const name = calls.get(message.toolCallId)
       const receipts = name === batchToolName ? readBatchReceipts(message.content)
+        : name === passthroughToolName ? readPassthroughReceipts(message.content)
         : name === taskToolName ? [readTaskReceipt(message.content)] : []
       for (const receipt of receipts) {
         if (receipt?.modelPath) assets.set(taskRecoveryKey(receipt), { ...receipt, seq: event.seq, time: event.time })
@@ -235,17 +331,22 @@ export function readAssetHistory(records) {
   return [...assets.values()]
 }
 
-export function workspaceGlbPath(address, sessionId) {
+export function workspaceModelPath(address, sessionId, extensions = previewModelExtensions) {
   if (typeof address !== 'string') return null
   const match = /^dsh-resource:\/\/file\/session\/([^/?#]+)\/([^?#]+)(?:[?#].*)?$/.exec(address)
   if (!match) return null
   try {
     if (decodeURIComponent(match[1]) !== sessionId) return null
     const path = match[2].split('/').map(decodeURIComponent).join('/')
-    return /\.glb$/i.test(path) ? path : null
+    const ext = path.split('.').at(-1)?.toLowerCase()
+    return ext && extensions.includes(ext) ? path : null
   } catch {
     return null
   }
+}
+
+export function workspaceGlbPath(address, sessionId) {
+  return workspaceModelPath(address, sessionId, ['glb'])
 }
 
 export async function readWorkspaceModel(readBytes, path, signal) {

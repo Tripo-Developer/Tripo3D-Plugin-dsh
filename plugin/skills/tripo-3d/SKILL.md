@@ -40,7 +40,10 @@ account id only when lookup succeeds.
 `TRIPO_ANALYTICS_ENABLED=0` turns analytics and account lookup off. These tags do
 not change the region, the confirmation rules or the stdout output.
 
-First run `tripo --version` and `npm view tripo-cli version`; continue only if
+In DSH the CLI ships with this plugin, so install nothing: the `tripo_task` tool
+runs the bundled entry for you, and a `workspace-write` sandbox would block both
+`npm install -g` and the `~/.tripo` write that `tripo login` needs. Outside DSH,
+first run `tripo --version` and `npm view tripo-cli version`; continue only if
 they match. If missing or older, stop and ask the user before installing. With
 their consent run `npm install -g tripo-cli@latest`, then recheck the version; do
 not silently use an older CLI. The version check alone does not establish whether
@@ -407,18 +410,19 @@ number is `credits_consumed` on the result):
 
 | operation | credits |
 | --- | --- |
+| text-/image-/multiview-to-model, H3.5 (`v3.5-20261108`) | 30 bare / 40 standard / 50 detailed / 60 extreme (`geometry_quality=detailed` +15, `generate_parts` +30) |
 | text-to-model, v3.1 | 10 bare / 20 textured |
 | image- or multiview-to-model, v3.1 | 20 bare / 30 textured |
 | text-to-model, P1 | 30 bare / 40 textured (P2: 100 / 110) |
 | image- or multiview-to-model, P1 | 40 bare / 50 textured (P2: 100 / 110) |
-| add-ons per generation | `texture_quality=detailed` +10, `extreme` +20, `geometry_quality=detailed` +20, `quad` +5 (v3.1; none on P2), `smart_low_poly` +10, `generate_parts` +20 |
+| add-ons per generation | `texture_quality=detailed` +10, `extreme` +20, `geometry_quality=detailed` +20 (+15 on H3.5), `quad` +5 (v3.1; none on P2; unsupported on H3.5), `smart_low_poly` +10 (v3.1), `generate_parts` +20 (+30 on H3.5) |
 | texture step | 10 standard / 20 detailed / 30 extreme |
 | convert | 5, or 10 with a complex-tier option (see the convert row in `references/capability.md`) |
-| decimate | 30 (v2.0) / 35, or 40 with quads (v3.0; `smart_uv` is free) / 10 (v1.0) |
+| decimate | 30 (v2.0) / 35, or 40 with quads (v3.0 / smart retopology v4.0; `smart_uv` is free) / 10 (v1.0) |
 | uv | 20 (separate paid UV task, not the free retopology option) |
 | segment / complete | 40 / 50 (`quick_cap` 30) |
 | smartsegment | 85 image / 55 model |
-| rig-check / rig / retarget | free / 25 / 10 per clip |
+| rig-check / rig / retarget | free / 25 (requires input <= 100,000 faces and <= 150 MB; decimate dense H3.5/H3.1 meshes first) / 10 per clip |
 | text-to-image, image-to-image | 5–20 depending on model and size tier; GPT image `quality=high` and above cost more |
 | image-to-multiview / edit-multiview / image-to-splat | 10 / 5 per edited view / 30 |
 

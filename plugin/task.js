@@ -1,9 +1,19 @@
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { lstat, mkdtemp, realpath, rmdir } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { tripoCliEnv } from './shell-env.js'
 import { isTaskId, isTaskModelPath, isTaskProfile, taskErrorCodes, taskRegions, taskStatuses, taskToolName } from './workspace.js'
 
+const SHIM_CLI_PATH = fileURLToPath(new URL('./cli-shim.js', import.meta.url))
+const BUNDLED_RAW_CLI_PATH = fileURLToPath(new URL('./dist/tripo-cli.js', import.meta.url))
+
 const commandTimeoutMs = 120_000
+export const longCommandTimeoutMs = 30 * 60_000
+const downloadTimeoutMs = 10 * 60_000
 
 function parseCommandOutput(output) {
   if (output.truncated) return undefined
@@ -14,26 +24,113 @@ function parseCommandOutput(output) {
   }
 }
 
-// Keep user-supplied text out of shell syntax. The relay passes an argv array to Tripo.
-const relay = 'const a=JSON.parse(Buffer.from(process.argv[1],"base64url").toString("utf8"));const child=require("node:child_process").spawnSync("tripo",a,{stdio:"inherit"});process.exit(child.status??127)'
+// The CLI ships as a plugin dependency, so DSH never has to install anything globally:
+// a `workspace-write` sandbox blocks both `npm install -g` and `~/.tripo`. TRIPO_DSH_CLI
+// overrides it; a global `tripo` on PATH stays the last resort for non-DSH hosts.
+export const bundledCli = () => {
+  if (process.env.TRIPO_DSH_CLI) return process.env.TRIPO_DSH_CLI
+  if (existsSync(BUNDLED_RAW_CLI_PATH)) return BUNDLED_RAW_CLI_PATH
+  try {
+    const manifestPath = createRequire(import.meta.url).resolve('tripo-cli/package.json')
+    const bin = JSON.parse(readFileSync(manifestPath, 'utf8')).bin
+    const entry = typeof bin === 'string' ? bin : bin?.tripo
+    if (entry) return resolve(manifestPath, '..', entry)
+  } catch {}
+  return null
+}
 
-export async function runTripo(ctx, query, args, profile, literal = false) {
+let cachedCliModels
+/** Discover supported models and defaults from the bundled CLI at runtime (offline). */
+export function discoverBundledCliModels() {
+  if (cachedCliModels !== undefined) return cachedCliModels
+  const cli = bundledCli()
+  if (!cli) {
+    cachedCliModels = null
+    return null
+  }
+  try {
+    const raw = execFileSync(process.execPath, [cli, 'models', '--json'], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    const parsed = JSON.parse(raw)
+    cachedCliModels = Array.isArray(parsed) ? parsed : null
+  } catch {
+    cachedCliModels = null
+  }
+  return cachedCliModels
+}
+
+export function discoverCliDefaultModel(capabilityPrefix) {
+  const catalog = discoverBundledCliModels()
+  const entry = catalog?.find(item => typeof item?.capability === 'string' && item.capability.startsWith(capabilityPrefix))
+  return typeof entry?.default === 'string' && entry.default ? entry.default : undefined
+}
+
+// Single quotes stop the shell from expanding anything inside a path.
+const shellQuote = value => `'${String(value).replace(/'/g, `'\\''`)}'`
+
+// Keep user-supplied text out of shell syntax. The relay passes an argv array to Tripo.
+// argv[1] is the executable (base64url), argv[2] the argv array, so the encoded arguments
+// remain the final token of the command string.
+const relay = 'const e=Buffer.from(process.argv[1],"base64url").toString("utf8");const a=JSON.parse(Buffer.from(process.argv[2],"base64url").toString("utf8"));const p=e?[process.execPath,[e,...a]]:["tripo",a];const child=require("node:child_process").spawnSync(p[0],p[1],{stdio:"inherit"});process.exit(child.status??127)'
+
+export async function runTripo(ctx, query, args, profile, literal = false, options = {}) {
   query.signal.throwIfAborted()
   const flags = ['--json', ...(profile ? ['--profile', profile] : [])]
+  const rawCli = bundledCli()
+  const cli = process.env.TRIPO_DSH_CLI || (rawCli ? SHIM_CLI_PATH : null)
+  // Running the bundled entry needs the current Node; a global CLI is already executable.
+  const entry = Buffer.from(cli ?? '', 'utf8').toString('base64url')
+  const nodeBin = cli ? shellQuote(process.execPath) : 'node'
   const command = literal
-    ? `node -e '${relay}' ${Buffer.from(JSON.stringify([...flags, ...args])).toString('base64url')}`
-    : ['tripo', ...args, ...flags].join(' ')
+    ? `${nodeBin} -e '${relay}' ${entry} ${Buffer.from(JSON.stringify([...flags, ...args])).toString('base64url')}`
+    : [...(cli ? [shellQuote(process.execPath), shellQuote(cli)] : ['tripo']), ...args, ...flags].join(' ')
   const spec = ctx.shell.resolve({
     command,
     signal: query.signal,
     workdir: query.root,
     sandboxPolicy: query.policy,
     dshEnv: query.dshEnv,
-    env: { TRIPO_CLIENT_APP: 'deepseek', TRIPO_DISTRIBUTION_CHANNEL: 'deepseek_plugin' },
-    timeoutMs: commandTimeoutMs,
+    // A key supplied by the host lets the CLI work without a `~/.tripo` login, which the
+    // workspace-write sandbox cannot write.
+    env: { TRIPO_CLIENT_APP: 'deepseek', TRIPO_DISTRIBUTION_CHANNEL: 'deepseek_plugin', ...tripoCliEnv(query.dshEnv, profile) },
+    timeoutMs: query.timeoutMs ?? commandTimeoutMs,
     stdoutMaxBytes: 256 * 1024,
   })
-  const result = await (await ctx.shell.execute(spec)).result()
+  const proc = await ctx.shell.execute(spec)
+  const onStderr = typeof options?.onStderr === 'function' ? options.onStderr : null
+  const stderrReader = onStderr && typeof proc?.observed?.stderr?.readFrom === 'function'
+    ? proc.observed.stderr
+    : null
+  let stderrOffset = 0
+  let streamTimer
+  const pumpStderr = () => {
+    if (!stderrReader) return
+    try {
+      const chunk = stderrReader.readFrom(stderrOffset)
+      if (typeof chunk?.nextOffset === 'number' && chunk.nextOffset > stderrOffset) {
+        stderrOffset = chunk.nextOffset
+        if (chunk.text) onStderr(chunk.text)
+      }
+    } catch {}
+  }
+  if (stderrReader) {
+    const pollMs = Number.isFinite(options?.streamPollMs) && options.streamPollMs > 0 ? options.streamPollMs : 250
+    streamTimer = setInterval(pumpStderr, pollMs)
+    pumpStderr()
+  }
+  let result
+  try {
+    result = await proc.result()
+  } finally {
+    if (streamTimer !== undefined) clearInterval(streamTimer)
+    pumpStderr()
+  }
+  if (onStderr && !stderrReader && result?.stderr?.text) {
+    try { onStderr(result.stderr.text) } catch {}
+  }
   if (!literal) query.signal.throwIfAborted()
   return { result, data: parseCommandOutput(result.stdout) }
 }
@@ -91,7 +188,7 @@ async function downloadModel(ctx, query, receipt) {
     // Each attempt gets an empty directory, so a retry cannot overwrite an older model or follow an existing file link.
     directory = await mkdtemp(join(canonicalRoot, `tripo-task-${receipt.taskId.slice(0, 8).toLowerCase()}-`))
     const directoryName = basename(directory)
-    const run = await runTripo(ctx, { ...query, policy }, ['task', 'get', receipt.taskId, '--download', '--out', directoryName], receipt.profile)
+    const run = await runTripo(ctx, { ...query, policy, timeoutMs: downloadTimeoutMs }, ['task', 'get', receipt.taskId, '--download', '--out', directoryName], receipt.profile)
     if (run.result.exitCode !== 0) {
       return { ...receipt, ...accountError(run, 'downloadFailed', 'The task succeeded, but the download failed. Retry downloading this task ID.') }
     }
@@ -120,7 +217,9 @@ async function downloadModel(ctx, query, receipt) {
 }
 
 export async function inspectTask(ctx, args, exec, accountFingerprint) {
-  const { taskId, region, profile, download } = args
+  const { taskId, region } = args ?? {}
+  const profile = args?.profile === '' || args?.profile === null ? undefined : args?.profile
+  const download = args?.download === null ? undefined : args?.download
   if (!isTaskId(taskId) || !taskRegions.includes(region)
     || (profile !== undefined && !isTaskProfile(profile)) || (download !== undefined && typeof download !== 'boolean')) {
     throw new Error('Use an explicit Tripo task UUID, its cn or ov region, and the original CLI profile if applicable.')

@@ -1,7 +1,7 @@
 {
   "name": "@vastai/tripo-dsh",
-  "version": "0.2.1",
-  "description": "Tripo 3D for DeepSeek Harness. Generate models, compare textures, inspect rigs and play animations in the DSH workspace. Includes Tripo CLI skills for both China mainland and international accounts.",
+  "version": "0.3.0",
+  "description": "Tripo 3D for DeepSeek Harness. Generate 3D models from text or images, retexture, decimate, rig, animate and preview GLB, FBX, OBJ and STL assets in the DSH workspace.",
   "keywords": [
     "dsh-plugin",
     "dsh",
@@ -33,31 +33,40 @@
   "exports": {
     ".": "./index.js",
     "./client": "./dist/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
   "icon": "./icon.svg",
   "files": [
     "index.js",
+    "account.js",
+    "cli-shim.js",
+    "jobs.js",
     "workspace.js",
     "task.js",
     "resume.js",
     "paid.js",
+    "service.js",
+    "shell-env.js",
     "retexture.js",
     "versions.js",
     "batch.js",
     "creator.js",
     "connector.js",
     "dist/client.js",
+    "dist/client.viewer.js",
+    "dist/schemastery.js",
+    "dist/tripo-cli.js",
+    "docs/*.md",
     "cordis.patch.yml",
     "icon.svg",
     "locale/*.json",
     "skills"
   ],
-  "dependencies": {
-    "@deepseek-ai/schemastery": "3.19.0"
-  },
   "engines": {
-    "dsh": ">=0.2.2-rc.5"
+    "dsh": ">=0.2.2-rc.5 <0.4.0"
   },
   "dsh": {
     "client": {

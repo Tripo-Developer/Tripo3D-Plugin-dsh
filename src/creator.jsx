@@ -1,9 +1,74 @@
-import { useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 
 const preset = 'tripo-3d-creator'
 const settingsEntry = 'tripo-3d'
 const packageName = '@vastai/tripo-dsh'
 const templates = { character: 'creatorCharacterDraft', prop: 'creatorPropDraft', connection: 'creatorConnectionDraft' }
+
+const accountWatchers = new Set()
+let accountEpoch = 0
+
+export function notifyTripoAccountChanged() {
+  accountEpoch += 1
+  for (const listener of accountWatchers) listener()
+}
+
+function subscribeAccountEpoch(listener) {
+  accountWatchers.add(listener)
+  return () => accountWatchers.delete(listener)
+}
+
+function unwrapRemoteReply(reply) {
+  if (!reply || typeof reply !== 'object') return null
+  if ('ok' in reply) {
+    if (!reply.ok) throw new Error(reply.error?.message || 'Tripo account service unavailable')
+    return reply.value
+  }
+  return reply
+}
+
+export function useTripoAccount(accountApi, preferredRegion) {
+  const epoch = useSyncExternalStore(subscribeAccountEpoch, () => accountEpoch)
+  const [state, setState] = useState({ loading: Boolean(accountApi), status: null })
+  const [manualTick, setManualTick] = useState(0)
+
+  const refresh = useCallback(() => {
+    setManualTick(n => n + 1)
+  }, [])
+
+  useEffect(() => {
+    if (!accountApi || typeof accountApi.status !== 'function') {
+      setState({ loading: false, status: null })
+      return
+    }
+    const controller = new AbortController()
+    setState(prev => ({ ...prev, loading: true }))
+    const region = preferredRegion === 'cn' || preferredRegion === 'ov' ? preferredRegion : undefined
+    Promise.resolve(accountApi.status(region ? { region } : {}, controller.signal))
+      .then(reply => {
+        if (controller.signal.aborted) return
+        setState({ loading: false, status: unwrapRemoteReply(reply) })
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setState(prev => ({ loading: false, status: prev.status }))
+      })
+    return () => controller.abort()
+  }, [accountApi, preferredRegion, epoch, manualTick])
+
+  const pendingKey = state.status?.pendingLogin
+    ? `${state.status.pendingLogin.region}:${state.status.pendingLogin.user_code}`
+    : ''
+
+  useEffect(() => {
+    if (!pendingKey || !accountApi || state.status?.connected) return
+    const timer = setInterval(() => {
+      setManualTick(n => n + 1)
+    }, 3500)
+    return () => clearInterval(timer)
+  }, [pendingKey, accountApi, state.status?.connected])
+
+  return { ...state, refresh }
+}
 
 export function startCreatorSession(uiWorkspace, t, template, workspaceId) {
   const prompt = template === undefined ? undefined : t(templates[template])
@@ -13,13 +78,185 @@ export function startCreatorSession(uiWorkspace, t, template, workspaceId) {
   })
 }
 
-function CreatorSettings({ useSettings, saveSettings, startSession, t }) {
+function formatNumber(n) {
+  return typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString() : '0'
+}
+
+function CreatorAccountSection({ accountApi, preferredRegion, t }) {
+  const { loading, status, refresh } = useTripoAccount(accountApi, preferredRegion)
+  const [siteRegion, setSiteRegion] = useState(preferredRegion === 'cn' || preferredRegion === 'ov' ? preferredRegion : 'cn')
+  const [showKeyForm, setShowKeyForm] = useState(false)
+  const [apiKey, setApiKey] = useState('')
+  const [busy, setBusy] = useState('')
+  const [feedback, setFeedback] = useState(null)
+
+  useEffect(() => {
+    if (status?.region === 'cn' || status?.region === 'ov') {
+      setSiteRegion(status.region)
+    } else if (preferredRegion === 'cn' || preferredRegion === 'ov') {
+      setSiteRegion(preferredRegion)
+    }
+  }, [status?.region, preferredRegion])
+
+  if (!accountApi) return null
+
+  const regionName = (r) => t(r === 'cn' ? 'creatorRegionCn' : 'creatorRegionOv')
+  const topUpUrl = status?.topUpUrl ?? (siteRegion === 'cn' ? 'https://developers.tripo3d.com' : 'https://developers.tripo3d.ai')
+  const pending = status?.pendingLogin
+
+  const handleBrowserSignIn = async () => {
+    if (busy) return
+    setBusy('signin')
+    setFeedback(null)
+    try {
+      await unwrapRemoteReply(await accountApi.signIn({ region: siteRegion }))
+      notifyTripoAccountChanged()
+    } catch {
+      setFeedback('accountAuthFailed')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const handleSaveKey = async (event) => {
+    event.preventDefault()
+    if (busy || !apiKey.trim()) return
+    setBusy('savekey')
+    setFeedback(null)
+    try {
+      await unwrapRemoteReply(await accountApi.saveKey({ region: siteRegion, apiKey: apiKey.trim() }))
+      setApiKey('')
+      setShowKeyForm(false)
+      setFeedback('accountKeySaved')
+      notifyTripoAccountChanged()
+    } catch {
+      setFeedback('accountAuthFailed')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const handleSignOut = async () => {
+    if (busy) return
+    setBusy('signout')
+    setFeedback(null)
+    try {
+      await unwrapRemoteReply(await accountApi.signOut({}))
+      setFeedback('accountSignedOut')
+      notifyTripoAccountChanged()
+    } catch {
+      setFeedback('accountAuthFailed')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  return <section className="tripo-dsh-result tripo-dsh-account-card" aria-label={t('accountSectionTitle')}>
+    <div className="tripo-dsh-task">
+      <h3>{t('accountSectionTitle')}</h3>
+      <span className="tripo-dsh-badge" data-connected={Boolean(status?.connected)}>
+        {status?.connected
+          ? t('accountConnectedBadge', { region: regionName(status.region) })
+          : t('accountDisconnectedBadge')}
+      </span>
+    </div>
+
+    {status?.connected && <div className="tripo-dsh-account-summary">
+      <p>
+        <strong>{t('accountBalanceLabel', { balance: formatNumber(status.balance) })}</strong>
+        {typeof status.frozen === 'number' && status.frozen > 0 && ` · ${t('accountFrozenLabel', { frozen: formatNumber(status.frozen) })}`}
+        {status.maskedKey && <> · <code>{status.maskedKey}</code></>}
+      </p>
+      <small>
+        {status.source === 'env'
+          ? t('accountSourceEnv')
+          : t('accountSourceProfile', { profile: status.profile ?? 'default' })}
+      </small>
+    </div>}
+
+    <div className="tripo-dsh-controls tripo-dsh-animation">
+      <label>{t('accountSiteRegion')}
+        <select value={siteRegion} disabled={Boolean(busy)} onChange={(event) => setSiteRegion(event.target.value)}>
+          <option value="cn">{t('creatorRegionCn')}</option>
+          <option value="ov">{t('creatorRegionOv')}</option>
+        </select>
+      </label>
+      <button type="button" disabled={Boolean(busy)} onClick={handleBrowserSignIn}>
+        {t(busy === 'signin' ? 'accountStartingSignIn' : 'accountBrowserSignIn')}
+      </button>
+      <button type="button" disabled={Boolean(busy)} onClick={() => { setShowKeyForm(v => !v); setFeedback(null) }}>
+        {t(showKeyForm ? 'accountHideKeyForm' : 'accountToggleKeyForm')}
+      </button>
+      <button type="button" disabled={Boolean(busy) || loading} onClick={refresh}>
+        {t('accountRefresh')}
+      </button>
+      <a className="tripo-dsh-link-btn" href={topUpUrl} target="_blank" rel="noopener noreferrer">
+        {t('accountTopUp')}
+      </a>
+      {status?.connected && status.source === 'profile' && <button type="button" disabled={Boolean(busy)} onClick={handleSignOut}>
+        {t('accountSignOut')}
+      </button>}
+    </div>
+
+    {pending && !status?.connected && <div className="tripo-dsh-device-box" role="status">
+      <p>{t('accountDeviceWaiting', { minutes: Math.max(1, Math.round((pending.expires_in ?? 600) / 60)) })}</p>
+      <div className="tripo-dsh-controls">
+        <a className="tripo-dsh-link-btn" href={pending.verification_url} target="_blank" rel="noopener noreferrer">
+          {t('accountOpenVerifyUrl')}
+        </a>
+        {pending.user_code && <code>{t('accountVerifyCode', { code: pending.user_code })}</code>}
+      </div>
+    </div>}
+
+    {showKeyForm && <form className="tripo-dsh-key-form" onSubmit={handleSaveKey}>
+      <label>{t('accountApiKeyLabel')}
+        <input
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          placeholder={t('accountApiKeyPlaceholder')}
+          value={apiKey}
+          disabled={Boolean(busy)}
+          onChange={(event) => setApiKey(event.target.value)}
+        />
+      </label>
+      <div className="tripo-dsh-controls">
+        <button type="submit" disabled={Boolean(busy) || !apiKey.trim()}>
+          {t(busy === 'savekey' ? 'accountSavingKey' : 'accountSaveKey')}
+        </button>
+      </div>
+    </form>}
+
+    {feedback && <p role="status">{t(feedback)}</p>}
+    <small className="tripo-dsh-muted">{t('accountBillingNotice')}</small>
+  </section>
+}
+
+function CreatorSettings({ view, useSettings, saveSettings, startSession, accountApi, t }) {
   const settings = useSettings()
   const [draft, setDraft] = useState(null)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState(null)
   const ready = settings.status === 'ready'
   const writable = ready && settings.writable
+  const configuredRegion = ready ? (draft?.values.defaultRegion ?? settings.value.defaultRegion) : 'auto'
+  const configuredFormat = ready ? (draft?.values.exportFormat ?? settings.value.exportFormat) : 'GLB'
+  const { status: accountStatus } = useTripoAccount(view === 'summary' ? accountApi : null, configuredRegion)
+
+  if (view === 'summary') {
+    const regionLabel = configuredRegion === 'cn' ? t('creatorRegionCn')
+      : configuredRegion === 'ov' ? t('creatorRegionOv')
+      : t('creatorRegionAuto')
+    if (accountStatus?.connected) {
+      return <span>{t('creatorSummaryConnected', {
+        region: t(accountStatus.region === 'cn' ? 'creatorRegionCn' : 'creatorRegionOv'),
+        balance: formatNumber(accountStatus.balance),
+        format: configuredFormat,
+      })}</span>
+    }
+    return <span>{t('creatorSummaryDisconnected', { region: regionLabel, format: configuredFormat })}</span>
+  }
+
   const change = (field, value) => {
     setDraft(current => ({
       revision: current?.revision ?? settings.revision,
@@ -35,7 +272,10 @@ function CreatorSettings({ useSettings, saveSettings, startSession, t }) {
       const accepted = await saveSettings(Object.entries(draft.values).map(([field, value]) => (
         { op: 'set', path: [field], value }
       )), draft.revision)
-      if (accepted) setDraft(null)
+      if (accepted) {
+        setDraft(null)
+        notifyTripoAccountChanged()
+      }
       setNotice(accepted ? 'creatorSettingsSaved' : 'creatorSettingsRefused')
     } catch {
       setNotice('creatorSettingsRefused')
@@ -43,43 +283,47 @@ function CreatorSettings({ useSettings, saveSettings, startSession, t }) {
       setBusy(false)
     }
   }
-  return <section className="tripo-dsh-result" aria-label={t('creatorSettings')}>
-    <h3>{t('creatorSettings')}</h3>
-    {!ready ? <p role="status">{t(settings.status === 'loading' ? 'loading' : 'creatorSettingsUnavailable')}</p> : <form onSubmit={save}>
-      <div className="tripo-dsh-controls tripo-dsh-animation">
-        <label>{t('creatorDefaultRegion')}
-          <select value={draft?.values.defaultRegion ?? settings.value.defaultRegion} disabled={!writable || busy}
-            onChange={(event) => change('defaultRegion', event.target.value)}>
-            <option value="auto">{t('creatorRegionAuto')}</option>
-            <option value="cn">{t('creatorRegionCn')}</option>
-            <option value="ov">{t('creatorRegionOv')}</option>
-          </select>
-        </label>
-        <label>{t('creatorExportFormat')}
-          <select value={draft?.values.exportFormat ?? settings.value.exportFormat} disabled={!writable || busy}
-            onChange={(event) => change('exportFormat', event.target.value)}>
-            <option value="GLB">GLB</option>
-            <option value="FBX">FBX</option>
-            <option value="OBJ">OBJ</option>
-          </select>
-        </label>
+  return <div className="tripo-dsh-settings-stack">
+    <CreatorAccountSection accountApi={accountApi} preferredRegion={configuredRegion} t={t} />
+    <section className="tripo-dsh-result" aria-label={t('creatorSettings')}>
+      <h3>{t('creatorSettings')}</h3>
+      {!ready ? <p role="status">{t(settings.status === 'loading' ? 'loading' : 'creatorSettingsUnavailable')}</p> : <form onSubmit={save}>
+        <div className="tripo-dsh-controls tripo-dsh-animation">
+          <label>{t('creatorDefaultRegion')}
+            <select value={configuredRegion} disabled={!writable || busy}
+              onChange={(event) => change('defaultRegion', event.target.value)}>
+              <option value="auto">{t('creatorRegionAuto')}</option>
+              <option value="cn">{t('creatorRegionCn')}</option>
+              <option value="ov">{t('creatorRegionOv')}</option>
+            </select>
+          </label>
+          <label>{t('creatorExportFormat')}
+            <select value={configuredFormat} disabled={!writable || busy}
+              onChange={(event) => change('exportFormat', event.target.value)}>
+              <option value="GLB">GLB</option>
+              <option value="FBX">FBX</option>
+              <option value="OBJ">OBJ</option>
+              <option value="STL">STL</option>
+            </select>
+          </label>
+        </div>
+        <p>{t('creatorSettingsScope')}</p>
+        <div className="tripo-dsh-controls">
+          <button type="submit" disabled={!writable || busy || !draft}>{t('creatorSaveSettings')}</button>
+          {draft && <button type="button" disabled={busy} onClick={() => { setDraft(null); setNotice(null) }}>
+            {t('creatorDiscardSettings')}
+          </button>}
+        </div>
+        {!writable && <p role="status">{t('creatorSettingsReadonly')}</p>}
+        {notice && <p role="status">{t(notice)}</p>}
+      </form>}
+      <div className="tripo-dsh-controls" aria-label={t('creatorTemplates')}>
+        <button type="button" onClick={() => startSession(t, 'character')}>{t('creatorCharacter')}</button>
+        <button type="button" onClick={() => startSession(t, 'prop')}>{t('creatorProp')}</button>
+        <button type="button" onClick={() => startSession(t, 'connection')}>{t('creatorCheckConnection')}</button>
       </div>
-      <p>{t('creatorSettingsScope')}</p>
-      <div className="tripo-dsh-controls">
-        <button type="submit" disabled={!writable || busy || !draft}>{t('creatorSaveSettings')}</button>
-        {draft && <button type="button" disabled={busy} onClick={() => { setDraft(null); setNotice(null) }}>
-          {t('creatorDiscardSettings')}
-        </button>}
-      </div>
-      {!writable && <p role="status">{t('creatorSettingsReadonly')}</p>}
-      {notice && <p role="status">{t(notice)}</p>}
-    </form>}
-    <div className="tripo-dsh-controls" aria-label={t('creatorTemplates')}>
-      <button type="button" onClick={() => startSession(t, 'character')}>{t('creatorCharacter')}</button>
-      <button type="button" onClick={() => startSession(t, 'prop')}>{t('creatorProp')}</button>
-      <button type="button" onClick={() => startSession(t, 'connection')}>{t('creatorCheckConnection')}</button>
-    </div>
-  </section>
+    </section>
+  </div>
 }
 
 function ConnectionCard({ phase, block, t }) {
@@ -101,7 +345,7 @@ function ConnectionCard({ phase, block, t }) {
   return <p>{t('creatorConnectionUnavailable')}</p>
 }
 
-export function registerCreatorClient(ctx, namespace) {
+export function registerCreatorClient(ctx, namespace, getAccountApi) {
   const toolSlot = 'tool.call.toolview'
   ctx.slots.inject(toolSlot, () => ctx.slots.register({
     name: toolSlot, key: 'tripo_connection', locale: namespace,
@@ -119,6 +363,7 @@ export function registerCreatorClient(ctx, namespace) {
           useSettings: () => useSyncExternalStore(subscribe, snapshot),
           saveSettings: (ops, revision) => form.mutate(ops, revision),
           startSession: (t, template) => startCreatorSession(scope.uiWorkspace, t, template),
+          accountApi: typeof getAccountApi === 'function' ? getAccountApi() : undefined,
         }),
       }, CreatorSettings)
     ))))

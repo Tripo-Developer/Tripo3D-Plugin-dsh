@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
 import { registerPaidTools } from '../plugin/paid.js'
+import { normalizeMockTripoCommand } from './cli-command-helper.mjs'
 
 const input = {
   operation: 'generate', region: 'cn', profile: 'studio',
@@ -33,7 +34,7 @@ function fixture({ ask = async () => answer(approve), submission = { task_id: ta
       resolve(spec) { return spec },
       async execute(spec) {
         assert.equal(spec.workdir, workspaceRoot)
-        const command = spec.command
+        const command = normalizeMockTripoCommand(spec.command)
         let data
         if (command.startsWith('tripo whoami ')) {
           data = identity

@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { recordSubmittedTask, registerTaskRecovery, registerTaskRecoveryRemote } from '../plugin/resume.js'
 import { registerTaskTool } from '../plugin/task.js'
 import { latestTaskReceipt, readAssetHistory, readTaskReceipt, readWorkspaceModel, workspaceGlbPath } from '../plugin/workspace.js'
+import { normalizeMockTripoCommand } from './cli-command-helper.mjs'
 
 const taskId = '2121a32d-4b39-45c2-b54a-591bca03d317'
 const otherTaskId = '08ffa228-6636-4c15-ada2-1b814a150bf5'
@@ -127,10 +128,11 @@ async function harness(t, replies, mode = 'workspace-write', switchedRoot) {
         assert.equal(spec.signal, abort.signal)
         assert.equal(spec.sandboxPolicy, policy)
         assert.equal(spec.dshEnv.DSH_SESSION_ID, session.id)
-        assert.match(spec.command, /^tripo (whoami|task get) /)
-        calls.push(spec.command)
+        const normalized = normalizeMockTripoCommand(spec.command)
+        assert.match(normalized, /^tripo (whoami|task get) /)
+        calls.push(normalized)
         const reply = replies[calls.length - 1]
-        return { async result() { return typeof reply === 'function' ? await reply(spec.command, root) : reply } }
+        return { async result() { return typeof reply === 'function' ? await reply(normalized, root) : reply } }
       },
     },
   })
@@ -292,9 +294,10 @@ async function recoveryHarness(t, replies, events = [], firstOwnedSeq = 0) {
     shell: { resolve: value => value, async execute(spec) {
       assert.equal(spec.workdir, root)
       assert.equal(spec.sandboxPolicy.mode, 'read-only')
-      assert.match(spec.command, /^tripo (whoami|task get) /)
-      assert.doesNotMatch(spec.command, /--download/)
-      calls.push(spec.command)
+      const normalized = normalizeMockTripoCommand(spec.command)
+      assert.match(normalized, /^tripo (whoami|task get) /)
+      assert.doesNotMatch(normalized, /--download/)
+      calls.push(normalized)
       const next = replies.shift()
       return { result: async () => typeof next === 'function' ? await next(spec) : next }
     } },

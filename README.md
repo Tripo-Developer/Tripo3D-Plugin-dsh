@@ -60,7 +60,7 @@ Only `plugin/` is published; its `files` allowlist keeps everything else out of 
 
 ## Install and verify
 
-Version **0.2.1** requires DSH `>=0.2.2-rc.5`. The latest `tripo-cli` is required: run `tripo --version` and
+Version **0.3.0** requires DSH `>=0.2.2-rc.5 <0.4.0`. Inside DSH, `tripo-cli` (`0.11.6`) and the settings schema are bundled directly into `plugin/dist/` so `plugin/package.json` carries zero runtime `dependencies` and works out of the box inside `workspace-write` sandboxes. Outside DSH, the latest `tripo-cli` is required: run `tripo --version` and
 compare it with `npm view tripo-cli version`; if it is missing or older, stop and,
 with the user's consent, install `npm install -g tripo-cli@latest`, then check the
 version again.

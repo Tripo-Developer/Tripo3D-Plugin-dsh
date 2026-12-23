@@ -7,6 +7,7 @@ import { recordSubmittedTask } from '../plugin/resume.js'
 import { createTripoQuery } from '../plugin/task.js'
 import { findTextureSource, readTextureVersions, recordTextureVersion, recoverTextureSubmission } from '../plugin/versions.js'
 import { rigBodyTypes, textureEndpoints } from '../plugin/workspace.js'
+import { normalizeMockTripoCommand } from './cli-command-helper.mjs'
 
 const sourceTaskId = '2121a32d-4b39-45c2-b54a-591bca03d317'
 const childTaskId = '08ffa228-6636-4c15-ada2-1b814a150bf5'
@@ -44,7 +45,8 @@ async function harness(t) {
     shellEnv: { collect: () => ({ DSH_HOME: home }) },
     sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: workspace }) },
     workingDirectory: { get: () => workspace },
-    shell: { resolve: options => options, execute: async ({ command }) => {
+    shell: { resolve: options => options, execute: async ({ command: rawCommand }) => {
+      const command = normalizeMockTripoCommand(rawCommand)
       calls.push(command)
       assert.match(command, /^tripo (whoami|task get) /)
       assert.match(command, /--profile studio$/)

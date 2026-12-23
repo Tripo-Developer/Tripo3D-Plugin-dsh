@@ -16,13 +16,14 @@ const releases = read('CHANGELOG.md').split(/^## /m).slice(1);
 test('workspace demo is opt-in and renders only recognised sample task IDs', async () => {
   const tools = [];
   const context = {
+    effect() {},
     skills: { registerProvider() {} },
     inject(names, register) {
-      if (names.includes('tools')) register({ tools: { register(tool) { tools.push(tool); } } });
+      if (names.includes('tools')) register({ effect() {}, tools: { register(tool) { tools.push(tool); } } });
     },
   };
   apply(context);
-  const standard = ['tripo_task', 'tripo_batch', 'tripo_estimate', 'tripo_submit', 'tripo_batch_estimate', 'tripo_batch_submit', 'tripo_connection'];
+  const standard = ['tripo', 'tripo_sign_in', 'tripo_task'];
   assert.deepEqual(tools.map(({ name }) => name), standard);
   tools.length = 0;
   apply(context, { workspaceDemo: true });
@@ -31,6 +32,12 @@ test('workspace demo is opt-in and renders only recognised sample task IDs', asy
   const ids = await tool.execute({});
   assert.deepEqual(readDemoTaskIds(tool.output.render({}, ids)), ['demo-mesh-a', 'demo-mesh-b']);
   assert.deepEqual(readDemoTaskIds([{ type: 'text', text: '["demo-mesh-a","demo-mesh-a","file:///tmp/x.glb"]' }]), ['demo-mesh-a']);
+  tools.length = 0;
+  apply(context, { legacyTools: true });
+  assert.deepEqual(
+    tools.map(({ name }) => name),
+    ['tripo', 'tripo_sign_in', 'tripo_task', 'tripo_batch', 'tripo_estimate', 'tripo_submit', 'tripo_batch_estimate', 'tripo_batch_submit', 'tripo_connection'],
+  );
 });
 
 test('release metadata and shared regional package stay consistent', () => {

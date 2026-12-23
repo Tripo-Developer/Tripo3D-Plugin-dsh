@@ -1,21 +1,43 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import en from '../plugin/locale/en.json'
 import zh from '../plugin/locale/zh.json'
-import { batchSubmitToolName, batchToolName, demoToolName, readBatchReceipts, readDemoTaskIds, isDemoTaskId, taskRecoveryEndpoint, taskRecoveryKey, taskToolName, submitToolName, readTaskReceipt, latestTaskReceipt, readWorkspaceModel, workspaceGlbPath, workspaceApprovalId, textureEndpoints, textureRemotePackage, retargetPresets } from '../plugin/workspace.js'
+import {
+  accountEndpoints, accountRemotePackage, batchSubmitToolName, batchToolName, demoToolName,
+  isDemoTaskId, latestTaskReceipt, previewModelExtensions, readBatchReceipts, readDemoTaskIds,
+  readTaskReceipt, readWorkspaceModel, retargetPresets, submitToolName, taskRecoveryEndpoint,
+  taskRecoveryKey, taskToolName, textureEndpoints, textureRemotePackage, workspaceApprovalId,
+  workspaceModelPath,
+} from '../plugin/workspace.js'
 import cube from './meshopt-cube.glb'
 import fox from './fox.glb'
-import { createGlbViewer } from './viewer.js'
 import { registerAssetLibrary } from './assets.jsx'
-import { registerCreatorClient } from './creator.jsx'
+import { registerCreatorClient, useTripoAccount } from './creator.jsx'
 import { FullscreenApproval, ModelOperationForm, motionLabel, useTextureVersions } from './retexture.jsx'
+
+let viewerModule
+/** Load the self-contained three.js viewer chunk once, the first time a model is shown. */
+function loadViewer() {
+  return viewerModule ??= require.async('./client.viewer.js').catch((error) => {
+    viewerModule = undefined
+    throw error
+  })
+}
 
 const tabId = '@vastai/tripo-dsh/workspace'
 const tabKind = 'tripo-workspace'
 const namespace = 'tripoWorkspace'
-const documentId = '@vastai/tripo-dsh/glb'
+const documentId = '@vastai/tripo-dsh/model'
 const empty = { ids: [], selected: undefined, tasks: new Map() }
 const sessions = new Map()
 const listeners = new Set()
+const autoOpenedTasks = new Set()
+
+const ONBOARDING_SCENARIOS = [
+  { id: 'character', titleKey: 'scenarioCharacterTitle', descKey: 'scenarioCharacterDesc', draftKey: 'scenarioCharacterDraft' },
+  { id: 'prop', titleKey: 'scenarioPropTitle', descKey: 'scenarioPropDesc', draftKey: 'scenarioPropDraft' },
+  { id: 'image', titleKey: 'scenarioImageTitle', descKey: 'scenarioImageDesc', draftKey: 'scenarioImageDraft' },
+  { id: 'print', titleKey: 'scenarioPrintTitle', descKey: 'scenarioPrintDesc', draftKey: 'scenarioPrintDraft' },
+]
 
 function workspaceFor(sessionId) {
   if (sessions.has(sessionId)) return sessions.get(sessionId)
@@ -60,7 +82,13 @@ function subscribe(listener) {
   return () => listeners.delete(listener)
 }
 
-function SessionTaskRecovery({ sessionId, resume }) {
+function insertDraftPrompt(inputActions, hasDraft, text) {
+  if (!inputActions || typeof inputActions.captureInsertion !== 'function') return false
+  const span = inputActions.captureInsertion()
+  return Boolean(inputActions.insertText(hasDraft ? `\n\n${text}\n\n` : text, { ...span, start: span.end }))
+}
+
+function SessionTaskRecovery({ sessionId, resume, openTask }) {
   const { tasks } = useSyncExternalStore(subscribe, () => workspaceFor(sessionId))
   const pending = [...tasks.values()].filter(task => ['queued', 'running'].includes(task.status)).map(taskRecoveryKey).join(',')
   useEffect(() => {
@@ -74,7 +102,13 @@ function SessionTaskRecovery({ sessionId, resume }) {
         if (signal.aborted) return
         if (!reply.ok) throw new Error('Task recovery unavailable')
         for (const receipt of reply.value.tasks) {
+          const autoKey = `${sessionId}/${taskRecoveryKey(receipt)}`
+          const hadModel = Boolean(workspaceFor(sessionId).tasks.get(taskRecoveryKey(receipt))?.modelPath)
           remember(sessionId, [receipt.taskId], undefined, receipt, true)
+          if (receipt.status === 'success' && receipt.modelPath && !hadModel && !autoOpenedTasks.has(autoKey)) {
+            autoOpenedTasks.add(autoKey)
+            openTask?.(receipt)
+          }
         }
         failures = 0
         if (!reply.value.polling) return
@@ -85,15 +119,16 @@ function SessionTaskRecovery({ sessionId, resume }) {
     }
     void refresh()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [sessionId, resume, pending])
+  }, [sessionId, resume, openTask, pending])
   return null
 }
 
-function ModelPreview({ bytes, t, comparisonView }) {
+function ModelPreview({ bytes, format, t, comparisonView }) {
   const container = useRef(null)
   const viewer = useRef(null)
   const playToggle = useRef(null)
   const [result, setResult] = useState(null)
+  const [clay, setClay] = useState(false)
   const [wireframe, setWireframe] = useState(false)
   const [skeletonVisible, setSkeletonVisible] = useState(false)
   const [clipIndex, setClipIndex] = useState(0)
@@ -103,7 +138,8 @@ function ModelPreview({ bytes, t, comparisonView }) {
 
   useEffect(() => {
     let disposed = false
-    try {
+    loadViewer().then(({ createGlbViewer }) => {
+      if (disposed) return
       viewer.current = createGlbViewer(container.current, {
         onPlaybackChange(playing) {
           if (!disposed) setPlaying(playing)
@@ -115,14 +151,12 @@ function ModelPreview({ bytes, t, comparisonView }) {
         },
       })
       const buffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer
-      viewer.current.load(buffer, { view: comparisonView?.current }).then((stats) => {
+      return viewer.current.load(buffer, { view: comparisonView?.current, format }).then((stats) => {
         if (!disposed) setResult(stats)
-      }, () => {
-        if (!disposed) setResult('error')
       })
-    } catch {
-      setResult('error')
-    }
+    }).catch(() => {
+      if (!disposed) setResult('error')
+    })
     return () => {
       disposed = true
       const view = comparisonView && viewer.current?.captureView()
@@ -130,16 +164,24 @@ function ModelPreview({ bytes, t, comparisonView }) {
       viewer.current?.dispose()
       viewer.current = null
     }
-  }, [bytes, comparisonView])
+  }, [bytes, format, comparisonView])
 
   const ready = result !== null && result !== 'error'
   return <>
     <div ref={container} className="tripo-dsh-canvas" data-play-mode={playMode} aria-label={t('preview')} />
-    <p role="status">{ready ? t('modelStats', result) : t(result === 'error' ? 'previewFailed' : 'loading')}</p>
+    <p role="status">
+      {ready
+        ? t(result.format && result.format !== 'GLB' ? 'modelStatsFormat' : 'modelStats', result)
+        : t(result === 'error' ? 'previewFailed' : 'loading')}
+    </p>
     {ready && result.boneCount > 0 && <p>{t('skeletonStats', { count: result.boneCount })}
       {!result.clips.length && ` · ${t('noAnimationClips')}`}</p>}
     <div className="tripo-dsh-controls">
       {!playMode && <>
+        <button type="button" aria-pressed={clay} disabled={!ready} onClick={() => {
+          viewer.current?.setClay?.(!clay)
+          setClay(!clay)
+        }}>{t('clayMode')}</button>
         <button type="button" aria-pressed={wireframe} disabled={!ready} onClick={() => {
           viewer.current?.setWireframe(!wireframe)
           setWireframe(!wireframe)
@@ -185,6 +227,7 @@ function ModelPreview({ bytes, t, comparisonView }) {
 
 function FilePreview({ path, readFile, t, documentLoad, comparisonView, modelCache }) {
   const [result, setResult] = useState(() => modelCache?.get(path) ?? null)
+  const format = path?.split('.').at(-1)?.toLowerCase()
   useEffect(() => {
     if (modelCache?.get(path)?.bytes.byteLength) return
     const controller = new AbortController()
@@ -214,12 +257,12 @@ function FilePreview({ path, readFile, t, documentLoad, comparisonView, modelCac
     void load()
     return () => controller.abort()
   }, [path, readFile, modelCache])
-  return result?.bytes ? <ModelPreview bytes={result.bytes} t={t} comparisonView={comparisonView} />
+  return result?.bytes ? <ModelPreview bytes={result.bytes} format={format} t={t} comparisonView={comparisonView} />
     : <p role="status">{t(result?.error ?? 'loading')}</p>
 }
 
-function DocumentGlb({ content, resourceAddress, sessionId, readFile, scrollportRef, t }) {
-  const path = workspaceGlbPath(resourceAddress, sessionId)
+function DocumentModel({ content, resourceAddress, sessionId, readFile, scrollportRef, t }) {
+  const path = workspaceModelPath(resourceAddress, sessionId)
   useEffect(() => {
     if (!path && content.kind === 'renderer') content.failed()
   }, [content, path])
@@ -231,12 +274,11 @@ function DocumentGlb({ content, resourceAddress, sessionId, readFile, scrollport
 
 function TaskActions({ task, inputActions, useInput, t, canContinue, inlineOperations }) {
   const [notice, setNotice] = useState(null)
-  const hasDraft = useInput((input) => Boolean(input.draft))
+  const hasDraft = useInput ? useInput((input) => Boolean(input.draft)) : false
   const insert = (operation) => {
-    const span = inputActions.captureInsertion()
     const details = { id: task.taskId, region: task.region, profile: task.profile ?? t('defaultProfile') }
     const draft = t(operation, details)
-    const added = inputActions.insertText(hasDraft ? `\n\n${draft}\n\n` : draft, { ...span, start: span.end })
+    const added = insertDraftPrompt(inputActions, hasDraft, draft)
     setNotice(added ? 'draftReady' : 'draftBusy')
   }
   return <>
@@ -257,6 +299,63 @@ function TaskActions({ task, inputActions, useInput, t, canContinue, inlineOpera
 function taskStatus(task, t) {
   const label = t(`status_${task.status}`)
   return typeof task.progress === 'number' && task.status === 'running' ? `${label} · ${task.progress}%` : label
+}
+
+function WorkspaceAccountCapsule({ accountApi, t }) {
+  const { loading, status, refresh } = useTripoAccount(accountApi)
+  if (!accountApi) return null
+  const topUpUrl = status?.topUpUrl ?? 'https://developers.tripo3d.ai'
+  const balanceText = typeof status?.balance === 'number' && Number.isFinite(status.balance)
+    ? status.balance.toLocaleString()
+    : '0'
+  return <div className="tripo-dsh-capsule-bar">
+    <span className="tripo-dsh-badge" data-connected={Boolean(status?.connected)}>
+      {status?.connected
+        ? t('capsuleCredits', {
+            region: t(status.region === 'cn' ? 'creatorRegionCn' : 'creatorRegionOv'),
+            balance: balanceText,
+          })
+        : t('capsuleNotConnected')}
+    </span>
+    <a className="tripo-dsh-link-btn" href={topUpUrl} target="_blank" rel="noopener noreferrer">
+      {t('capsuleTopUp')}
+    </a>
+    <button type="button" disabled={loading} onClick={refresh} title={t('accountRefresh')}>
+      {t('assetRefresh')}
+    </button>
+  </div>
+}
+
+function WorkspaceOnboarding({ sessionId, tab, inputActions, useInput, t }) {
+  const [notice, setNotice] = useState(null)
+  const hasDraft = useInput ? useInput((input) => Boolean(input.draft)) : false
+  const handleScenario = (draftKey) => {
+    const added = insertDraftPrompt(inputActions, hasDraft, t(draftKey))
+    setNotice(added ? 'draftReady' : 'draftBusy')
+  }
+  const openBundledSample = () => {
+    remember(sessionId, ['demo-mesh-b', 'demo-mesh-a'], 'demo-mesh-b')
+    tab.actions.openTab(tabKind, { params: { taskId: 'demo-mesh-b', taskKey: 'demo-mesh-b' } })
+  }
+  return <div className="tripo-dsh-onboarding">
+    <div className="tripo-dsh-result">
+      <h3>{t('onboardingTitle')}</h3>
+      <p>{t('onboardingSubtitle')}</p>
+      <div className="tripo-dsh-controls">
+        <button type="button" onClick={openBundledSample}>{t('previewBundledSample')}</button>
+      </div>
+    </div>
+    <div className="tripo-dsh-scenario-grid">
+      {ONBOARDING_SCENARIOS.map((item) => (
+        <article key={item.id} className="tripo-dsh-result tripo-dsh-scenario-card">
+          <h3>{t(item.titleKey)}</h3>
+          <p>{t(item.descKey)}</p>
+          <button type="button" onClick={() => handleScenario(item.draftKey)}>{t('tryScenario')}</button>
+        </article>
+      ))}
+    </div>
+    {notice && <p role="status">{t(notice)}</p>}
+  </div>
 }
 
 function AssetWorkspace({ task, sessionId, tab, textureApi, submitQuote, readFile, inputActions, useInput, t }) {
@@ -345,7 +444,7 @@ function AssetWorkspace({ task, sessionId, tab, textureApi, submitQuote, readFil
   </>
 }
 
-function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot, inputActions, useInput, readFile, textureApi, t }) {
+function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot, inputActions, useInput, readFile, textureApi, accountApi, t }) {
   const { tab, sidebar } = useTabInfo()
   const [questionIds, setQuestionIds] = useState([])
   async function submitQuote(quoteId, signal) {
@@ -377,8 +476,11 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
     return () => controller.abort()
   }, [textureApi, sessionId, params?.taskId])
   const panel = <section className="tripo-dsh-panel" aria-label="Tripo 3D">
-    <h2>Tripo 3D</h2>
-    {ids.length === 0 ? <p>{t('noResults')}</p> : <>
+    <div className="tripo-dsh-topbar">
+      <h2>Tripo 3D</h2>
+      <WorkspaceAccountCapsule accountApi={accountApi} t={t} />
+    </div>
+    {ids.length === 0 ? <WorkspaceOnboarding sessionId={sessionId} tab={tab} inputActions={inputActions} useInput={useInput} t={t} /> : <>
       <div className="tripo-dsh-controls" aria-label={t('taskList')}>
         {ids.map(key => {
           const entry = tasks.get(key)
@@ -394,7 +496,7 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
         readFile={readFile} t={t} inputActions={inputActions} useInput={useInput} /> : <>
         <strong>{t(taskId)}</strong>
         <p>{taskId} · {t(animated ? 'animatedDemoStatus' : 'demoStatus')}</p>
-        {tab.visible && <ModelPreview key={taskId} bytes={animated ? fox : cube} t={t} />}
+        {tab.visible && <ModelPreview key={taskId} bytes={animated ? fox : cube} format="glb" t={t} />}
       </>}
     </>}
   </section>
@@ -495,14 +597,49 @@ function BatchSubmitCard({ block, phase, t, ...props }) {
 export const inject = ['slots', 'sidebarRight', 'sidebarRightTabs', 'locale', 'remote', 'remote.workspaceFiles']
 
 export async function apply(ctx) {
+  ctx.effect(() => () => {
+    sessions.clear()
+    listeners.clear()
+    autoOpenedTasks.clear()
+  })
   ctx.effect(() => ctx.locale.register(namespace, { en: en.workspace, zh: zh.workspace }))
-  registerCreatorClient(ctx, namespace)
+
+  let currentAccountApi
+  if (typeof ctx.remote.$mount === 'function') {
+    ctx.inject(['remote'], scope => scope.remote.$mount({ package: accountRemotePackage, descriptors: accountEndpoints }))
+    ctx.inject(['remote.tripoAccount'], scope => {
+      currentAccountApi = scope.remote.tripoAccount
+      scope.effect(() => () => {
+        if (currentAccountApi === scope.remote.tripoAccount) currentAccountApi = undefined
+      })
+    })
+  }
+  registerCreatorClient(ctx, namespace, () => currentAccountApi)
+
   ctx.effect(() => ctx.sidebarRightTabs.register({ id: tabId, kind: tabKind, title: () => 'Tripo 3D' }))
   ctx.effect(() => {
     const style = document.createElement('style')
     style.textContent = `
       .tripo-dsh-panel { box-sizing: border-box; height: 100%; overflow: auto; padding: 16px; }
-      .tripo-dsh-panel h2 { margin: 0 0 12px; font-size: 16px; }
+      .tripo-dsh-topbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+      .tripo-dsh-topbar h2, .tripo-dsh-panel h2 { margin: 0; font-size: 16px; }
+      .tripo-dsh-capsule-bar { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+      .tripo-dsh-badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 12px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); color: var(--dsw-alias-label-secondary); }
+      .tripo-dsh-badge[data-connected="true"] { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2ea043) 45%, transparent); color: var(--dsw-alias-label-primary); }
+      .tripo-dsh-link-btn { display: inline-flex; align-items: center; padding: 5px 9px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); border-radius: 6px; color: inherit; text-decoration: none; font-size: 12.5px; }
+      .tripo-dsh-link-btn:hover { border-color: var(--dsw-alias-link, #5472ff); }
+      .tripo-dsh-settings-stack, .tripo-dsh-onboarding { display: flex; flex-direction: column; gap: 12px; }
+      .tripo-dsh-scenario-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+      .tripo-dsh-scenario-card { display: flex; flex-direction: column; justify-content: space-between; gap: 6px; }
+      .tripo-dsh-scenario-card p { margin: 0 0 6px; font-size: 12.5px; line-height: 1.45; }
+      .tripo-dsh-account-card h3 { margin: 0; font-size: 14px; }
+      .tripo-dsh-account-summary { margin: 8px 0 10px; }
+      .tripo-dsh-account-summary p { margin: 0 0 2px; color: var(--dsw-alias-label-primary); }
+      .tripo-dsh-device-box { margin: 8px 0; padding: 8px 10px; border-radius: 6px; border: 1px dashed var(--dsw-alias-link, #5472ff); }
+      .tripo-dsh-key-form { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
+      .tripo-dsh-key-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
+      .tripo-dsh-key-form input { padding: 6px 8px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); border-radius: 6px; background: transparent; color: inherit; font: inherit; }
+      .tripo-dsh-muted { display: block; margin-top: 6px; color: var(--dsw-alias-label-tertiary, #888); font-size: 12px; }
       .tripo-dsh-panel p { margin: 8px 0 12px; color: var(--dsw-alias-label-secondary); }
       .tripo-dsh-canvas { width: 100%; height: clamp(160px, 42vh, 480px); background: #202632; border-radius: 8px; overflow: hidden; }
       .tripo-dsh-canvas[data-play-mode="true"]:focus-within { outline: 2px solid var(--dsw-alias-link, #5472ff); outline-offset: 2px; }
@@ -514,7 +651,7 @@ export async function apply(ctx) {
       .tripo-dsh-task small { margin-inline-start: 4px; color: var(--dsw-alias-label-secondary); }
       .tripo-dsh-result { padding: 10px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); border-radius: 8px; }
       .tripo-dsh-texture { margin: 14px 0; padding-block: 10px; border-block: 1px solid var(--dsw-alias-label-quaternary, #8886); }
-      .tripo-dsh-texture h3, .tripo-dsh-panel section h3 { font-size: 14px; margin: 0 0 8px; }
+      .tripo-dsh-texture h3, .tripo-dsh-panel section h3, .tripo-dsh-scenario-card h3 { font-size: 14px; margin: 0 0 6px; }
       .tripo-dsh-texture textarea { display: block; width: 100%; box-sizing: border-box; resize: vertical; margin: 6px 0 8px; padding: 7px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); border-radius: 6px; background: transparent; color: inherit; font: inherit; }
       .tripo-dsh-rigging { margin-block: 12px; }
       .tripo-dsh-rigging summary { width: fit-content; cursor: pointer; }
@@ -545,21 +682,27 @@ export async function apply(ctx) {
   }))
   ctx.inject(['documentPreviews'], scope => {
     scope.effect(() => scope.documentPreviews.register({
-      id: documentId, extensions: ['glb'], binaryExtensions: ['glb'], title: () => 'Tripo 3D', loading: 'renderer',
+      id: documentId,
+      extensions: [...previewModelExtensions],
+      binaryExtensions: [...previewModelExtensions],
+      title: () => 'Tripo 3D',
+      loading: 'renderer',
     }))
-    const document = 'sidebar.right.tab.document'
-    scope.slots.inject(document, () => scope.slots.register({
-      name: document, key: documentId, locale: namespace, inject: sessionId => ({
+    const documentSlot = 'sidebar.right.tab.document'
+    scope.slots.inject(documentSlot, () => scope.slots.register({
+      name: documentSlot, key: documentId, locale: namespace, inject: sessionId => ({
         sessionId,
         readFile: (path, options, signal) => scope.remote.workspaceFiles.readBytes(sessionId, path, options, signal),
       }),
-    }, DocumentGlb))
+    }, DocumentModel))
   })
 
   const tabSlot = 'sidebar.right.pane.tab'
   const registerWorkspace = (scope, textureApi) => scope.slots.inject(tabSlot, () => scope.slots.register({
     name: tabSlot, key: tabId, locale: namespace, inject: (sessionId) => ({
-      sessionId, textureApi,
+      sessionId,
+      textureApi,
+      accountApi: currentAccountApi,
       readFile: (path, options, signal) => scope.remote.workspaceFiles.readBytes(sessionId, path, options, signal),
     }),
   }, Workspace))
@@ -578,7 +721,14 @@ export async function apply(ctx) {
   ctx.inject(['remote.tripoTasks'], scope => {
     const resume = (sessionId, signal) => scope.remote.tripoTasks.resume(sessionId, signal)
     scope.slots.inject(header, () => scope.slots.register({
-      name: header, id: 'tripo-task-recovery', locale: namespace, inject: sessionId => ({ sessionId, resume }),
+      name: header,
+      id: 'tripo-task-recovery',
+      locale: namespace,
+      inject: sessionId => ({
+        sessionId,
+        resume,
+        openTask: receipt => open(sessionId, [receipt.taskId], receipt.taskId, receipt),
+      }),
     }, SessionTaskRecovery))
   })
   ctx.slots.inject(header, () => ctx.slots.register({

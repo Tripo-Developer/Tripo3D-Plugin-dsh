@@ -1,13 +1,7 @@
 #!/usr/bin/env node
 /**
- * Pre-publish validation: checks plugin/ against the DSH bundle conventions
- * (deepseek-harness docs/user/develop/basic/publish.md) and this repository's
- * package constraints.
- *
- * Besides the static checks, it imports plugin/index.js and drives
- * registerProvider → list() → get() with a fake ctx, verifying the provider
- * against the DSH skills registry's candidate rules (kebab-case names, bundled
- * rank 600, frontmatter stripped).
+ * Pre-publish validation: checks plugin/ against the DSH Marketplace & bundle
+ * conventions and this repository's package constraints.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
@@ -15,15 +9,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGIN = join(ROOT, 'plugin');
-/** Default catalogDescriptionMaxLength of DSH tool-skill: longer descriptions are truncated in the model catalog. */
 const CATALOG_DESCRIPTION_MAX = 500;
-/** BUNDLED_SKILL_RANK of @deepseek-ai/dsh-skill: the standard rank for packaged skill providers. */
 const BUNDLED_SKILL_RANK = 600;
-/** Longest allowed SKILL.md; reference material belongs in the skill's references/ directory. */
 const SKILL_MAX_LINES = 500;
-/** Attribution values every tripo-cli call made by these skills must carry. */
+const MAX_PACKAGE_BYTES = 20 * 1024 * 1024;
+const MAX_DETAIL_LINKS = 3;
+const WHITELISTED_LINK_HOSTS = new Set(['www.tripo3d.ai', 'tripo3d.ai', 'developers.tripo3d.com', 'developers.tripo3d.ai']);
 const ATTRIBUTION = ['TRIPO_CLIENT_APP=deepseek', 'TRIPO_DISTRIBUTION_CHANNEL=deepseek_plugin'];
-/** Han characters, CJK symbols and punctuation, and full-width forms. */
 const CJK = /[\p{Script=Han}\u3000-\u303F\uFF00-\uFFEF]/u;
 const TEXT_EXTENSIONS = new Set(['.md', '.js', '.jsx', '.mjs', '.json', '.yml', '.yaml']);
 
@@ -40,7 +32,6 @@ const fail = (msg) => {
 };
 const check = (cond, msg) => (cond ? ok(msg) : fail(msg));
 
-/** Source text files under dir, excluding dependencies and generated bundles. */
 function textFiles(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
@@ -50,6 +41,14 @@ function textFiles(dir) {
     }
     return TEXT_EXTENSIONS.has(extname(entry.name)) || entry.name === '.gitignore' ? [path] : [];
   });
+}
+
+function directoryBytes(dir) {
+  return readdirSync(dir, { withFileTypes: true }).reduce((sum, entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) return entry.name === 'node_modules' ? sum : sum + directoryBytes(path);
+    return entry.isFile() ? sum + statSync(path).size : sum;
+  }, 0);
 }
 
 // ---- bundle manifest (package.json) ------------------------------------------
@@ -65,34 +64,56 @@ try {
   fail(`package.json does not parse: ${err.message}`);
 }
 
-check(/^(@[a-z0-9-]+\/)?[a-z0-9][a-z0-9._-]*$/.test(pkg.name ?? ''), `name "${pkg.name}" is a valid npm package name`);
+check(/^@[a-z0-9-]+\/[a-z0-9][a-z0-9._-]*$/.test(pkg.name ?? '') && !/^@deepseek/i.test(pkg.name ?? ''), `name "${pkg.name}" uses a non-DeepSeek @company/name scope`);
 check(/^\d+\.\d+\.\d+$/.test(pkg.version ?? ''), `version "${pkg.version}" is x.y.z`);
-check(typeof pkg.description === 'string' && pkg.description.length > 0, 'description is not empty');
+check(typeof pkg.description === 'string' && pkg.description.length > 0 && !/https?:\/\//i.test(pkg.description), 'description is non-empty and embeds no external URLs');
 check(pkg.type === 'module', 'type is "module" (ESM plugin entry)');
 check(pkg.main === 'index.js', 'main points to index.js');
 check(existsSync(join(PLUGIN, 'index.js')), 'index.js exists');
 check((pkg.keywords ?? []).includes('dsh-plugin'), 'keywords include "dsh-plugin" (ecosystem discovery convention)');
 check(pkg.license === 'MIT', 'license is MIT');
 if ((pkg.name ?? '').startsWith('@')) {
-  check(pkg.publishConfig?.access === 'public', 'scoped package declares publishConfig.access = public (npm publish otherwise defaults to private and fails)');
+  check(pkg.publishConfig?.access === 'public', 'scoped package declares publishConfig.access = public');
 }
 
 const patchRel = pkg.dsh?.bundle?.patch;
-check(typeof patchRel === 'string' && patchRel.length > 0, 'dsh.bundle.patch is declared (without it the package installs as a plain dependency and activates no layer)');
+check(typeof patchRel === 'string' && patchRel.length > 0, 'dsh.bundle.patch is declared');
 const patchPath = patchRel ? resolve(PLUGIN, patchRel) : null;
 check(patchPath !== null && existsSync(patchPath), `patch file ${patchRel} exists`);
 
-for (const entry of ['index.js', 'workspace.js', 'task.js', 'resume.js', 'paid.js', 'retexture.js', 'versions.js', 'batch.js', 'creator.js', 'connector.js', 'dist/client.js', 'cordis.patch.yml', 'icon.svg', 'locale/*.json', 'skills']) {
-  check((pkg.files ?? []).includes(entry), `files includes "${entry}" (complete npm package)`);
+for (const [expKey, expVal] of [['.', './index.js'], ['./client', './dist/client.js'], ['./cordis.patch.yml', './cordis.patch.yml'], ['./locale/*.json', './locale/*.json'], ['./icon', './icon.svg'], ['./package.json', './package.json']]) {
+  check(pkg.exports?.[expKey] === expVal, `exports["${expKey}"] points to "${expVal}"`);
 }
 
-// Display fields DSH reads for installed plugins and the plugin market index (deepseek-harness apps/plugin-market-generator).
-check(typeof pkg.engines?.dsh === 'string' && pkg.engines.dsh.trim().length > 0, `engines.dsh "${pkg.engines?.dsh}" declares the supported DSH range (installation refuses a running DSH outside it)`);
+const requiredFiles = [
+  'index.js', 'account.js', 'cli-shim.js', 'jobs.js', 'workspace.js', 'task.js', 'resume.js',
+  'paid.js', 'service.js', 'shell-env.js', 'retexture.js', 'versions.js', 'batch.js',
+  'creator.js', 'connector.js', 'dist/client.js', 'dist/client.viewer.js',
+  'dist/schemastery.js', 'dist/tripo-cli.js', 'docs/*.md', 'cordis.patch.yml',
+  'icon.svg', 'locale/*.json', 'skills',
+];
+for (const entry of requiredFiles) {
+  check((pkg.files ?? []).includes(entry), `files includes "${entry}"`);
+}
+for (const builtArtifact of ['dist/client.js', 'dist/client.viewer.js', 'dist/schemastery.js', 'dist/tripo-cli.js']) {
+  check(existsSync(join(PLUGIN, builtArtifact)), `built artifact plugin/${builtArtifact} exists`);
+}
+
+const totalBytes = directoryBytes(PLUGIN);
+check(totalBytes <= MAX_PACKAGE_BYTES, `plugin directory size is ${(totalBytes / (1024 * 1024)).toFixed(2)} MiB, <= 20 MiB`);
+
+check(typeof pkg.engines?.dsh === 'string' && pkg.engines.dsh.trim().length > 0, `engines.dsh "${pkg.engines?.dsh}" declares the supported DSH range`);
 const iconPath = typeof pkg.icon === 'string' ? resolve(PLUGIN, pkg.icon) : null;
 check(
   iconPath !== null && iconPath.startsWith(PLUGIN + sep) && /\.(svg|png|jpe?g|webp)$/i.test(iconPath) && existsSync(iconPath) && statSync(iconPath).size <= 256 * 1024,
   `icon "${pkg.icon}" is an SVG, PNG, JPEG or WebP file inside the package, at most 256 KiB`,
 );
+
+// Official DSH Marketplace rules forbid setting "dependencies" in plugin/package.json.
+for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies', 'scripts']) {
+  check(!(field in pkg), `plugin/package.json omits "${field}" (dependencies bundled at build time; no install scripts)`);
+}
+
 for (const language of ['en', 'zh']) {
   let meta;
   try {
@@ -102,14 +123,44 @@ for (const language of ['en', 'zh']) {
   }
   check(
     typeof meta?.title === 'string' && meta.title.trim() !== '' && typeof meta?.description === 'string' && meta.description.trim() !== '',
-    `locale/${language}.json has meta.title and meta.description (plugin card title and description)`,
+    `locale/${language}.json has meta.title and meta.description`,
   );
-}
+  check(
+    !/https?:\/\/|www\./i.test(meta?.description ?? ''),
+    `locale/${language}.json meta.description embeds zero external URLs`,
+  );
+  const desc = meta?.description ?? '';
+  const hasDisclosure = language === 'zh'
+    ? /Tripo/.test(desc) && /\u4e91\u7aef/.test(desc) && /VAST/.test(desc) && /\u975e\s*DeepSeek/.test(desc)
+    : /Tripo/.test(desc) && /cloud/i.test(desc) && /VAST/.test(desc) && /not\s+DeepSeek/i.test(desc);
+  check(hasDisclosure, `locale/${language}.json meta.description discloses regional Tripo cloud data destination and VAST/Tripo billing subject`);
 
-// The Host-compatible settings schema is the only runtime dependency.
-check(JSON.stringify(pkg.dependencies) === JSON.stringify({ '@deepseek-ai/schemastery': '3.19.0' }), 'only the pinned Host settings schema is a runtime dependency');
-for (const field of ['devDependencies', 'peerDependencies', 'scripts']) {
-  check(!(field in pkg) || Object.keys(pkg[field]).length === 0, `no "${field}" (no install-time scripts)`);
+  const detailRel = meta?.detail;
+  const detailPath = typeof detailRel === 'string' ? resolve(PLUGIN, detailRel) : null;
+  check(
+    detailPath !== null && detailPath.startsWith(PLUGIN + sep) && existsSync(detailPath),
+    `locale/${language}.json meta.detail "${detailRel}" resolves inside plugin/`,
+  );
+  if (detailPath && existsSync(detailPath)) {
+    const detailText = readFileSync(detailPath, 'utf8');
+    const urls = [...detailText.matchAll(/https?:\/\/[^\s)>\]]+/gi)].map((m) => m[0]);
+    check(
+      urls.length >= 1 && urls.length <= MAX_DETAIL_LINKS,
+      `${detailRel} contains ${urls.length} external link(s), <= ${MAX_DETAIL_LINKS}`,
+    );
+    const nonWhitelisted = urls.filter((raw) => {
+      try {
+        const u = new URL(raw);
+        return u.protocol !== 'https:' || !WHITELISTED_LINK_HOSTS.has(u.hostname);
+      } catch {
+        return true;
+      }
+    });
+    check(
+      nonWhitelisted.length === 0,
+      `${detailRel} links use whitelisted HTTPS Tripo domains only${nonWhitelisted.length ? ` (invalid: ${nonWhitelisted.join(', ')})` : ''}`,
+    );
+  }
 }
 
 // ---- cordis.patch.yml --------------------------------------------------------
@@ -118,8 +169,8 @@ console.log('cordis.patch.yml');
 if (patchPath && existsSync(patchPath)) {
   const patchText = readFileSync(patchPath, 'utf8');
   check(/^\s*-\s*insert:/m.test(patchText), 'patch has an insert section');
-  check(new RegExp(`name:\\s*['"]?${pkg.name}['"]?\\s*$`, 'm').test(patchText), `insert row name references the package name "${pkg.name}" (Node resolves the installed code)`);
-  check(/id:\s*\S+/m.test(patchText), 'insert row has an id (users can override or disable it by id)');
+  check(new RegExp(`name:\\s*['"]?${pkg.name}['"]?\\s*$`, 'm').test(patchText), `insert row name references the package name "${pkg.name}"`);
+  check(/id:\s*\S+/m.test(patchText), 'insert row has an id');
 }
 
 // ---- plugin module behavior --------------------------------------------------
@@ -133,6 +184,7 @@ check(typeof mod.apply === 'function', 'exports an apply function');
 const registered = [];
 const registeredTools = [];
 const fakeCtx = {
+  effect() {},
   inject(names, apply) {
     if (names.includes('tools')) apply({ tools: { register(tool) { registeredTools.push(tool.name); } } });
   },
@@ -145,10 +197,24 @@ const fakeCtx = {
 };
 mod.apply(fakeCtx);
 check(registered.length === 1, 'apply registers exactly one skill provider');
-check(registeredTools.includes('tripo_task'), 'apply registers the read-only task tool');
-check(registeredTools.includes('tripo_estimate') && registeredTools.includes('tripo_submit'), 'apply registers the estimate and confirmed submission tools');
-check(registeredTools.includes('tripo_batch') && registeredTools.includes('tripo_connection'), 'apply registers the batch and connection tools');
-check(registeredTools.includes('tripo_batch_estimate') && registeredTools.includes('tripo_batch_submit'), 'apply registers batch generation estimates and confirmed submissions');
+check(
+  JSON.stringify(registeredTools) === JSON.stringify(['tripo', 'tripo_sign_in', 'tripo_task']),
+  `default apply registers the clean 3-tool surface (found: ${registeredTools.join(', ')})`,
+);
+
+const legacyTools = [];
+mod.apply({
+  ...fakeCtx,
+  inject(names, apply) {
+    if (names.includes('tools')) apply({ effect() {}, tools: { register(tool) { legacyTools.push(tool.name); } } });
+  },
+  skills: { registerProvider: () => () => {} },
+}, { legacyTools: true });
+check(
+  legacyTools.includes('tripo_estimate') && legacyTools.includes('tripo_submit') && legacyTools.includes('tripo_batch') && legacyTools.includes('tripo_connection'),
+  'legacyTools: true enables backwards-compatible quote and connection tools',
+);
+
 const provider = registered[0] ?? {};
 check(typeof provider.name === 'string' && provider.name.length > 0, `provider name "${provider.name}"`);
 
@@ -172,7 +238,7 @@ for (const candidate of candidates) {
   check(normalized.length > 0, `candidate "${n}" description is not empty`);
   check(
     normalized.length <= CATALOG_DESCRIPTION_MAX,
-    `candidate "${n}" description is ${normalized.length} characters, ≤ ${CATALOG_DESCRIPTION_MAX} (longer text is truncated in the model catalog)`,
+    `candidate "${n}" description is ${normalized.length} characters, ≤ ${CATALOG_DESCRIPTION_MAX}`,
   );
   check(candidate.rank === BUNDLED_SKILL_RANK, `candidate "${n}" rank is ${BUNDLED_SKILL_RANK} (BUNDLED_SKILL_RANK)`);
   check(candidate.source === 'bundled', `candidate "${n}" source is bundled`);
@@ -217,12 +283,12 @@ for (const dir of skillDirs) {
   const description = descIndex >= 0 ? frontmatter[descIndex].slice('description:'.length).trim() : '';
   check(
     description.length > 0 && !/^[>|]/.test(description) && !/^\s/.test(frontmatter[descIndex + 1] ?? ''),
-    `${rel} description is a single-line plain value (index.js reads one line only)`,
+    `${rel} description is a single-line plain value`,
   );
   check(/cannot execute\s+shell/.test(body), `${rel} keeps the shell-unavailable clause`);
   check(ATTRIBUTION.every((value) => body.includes(value)), `${rel} sets the DeepSeek attribution values (${ATTRIBUTION.join(', ')})`);
   const lines = text.split('\n').length;
-  check(lines <= SKILL_MAX_LINES, `${rel} has ${lines} lines, ≤ ${SKILL_MAX_LINES} (move reference material to references/)`);
+  check(lines <= SKILL_MAX_LINES, `${rel} has ${lines} lines, ≤ ${SKILL_MAX_LINES}`);
 }
 
 for (const file of textFiles(join(PLUGIN, 'skills')).filter((path) => path.endsWith('.md'))) {
@@ -254,8 +320,7 @@ check(/npmmirror/.test(tripoSkill), 'tripo-3d keeps the npmmirror hint for China
 // ---- repository text ---------------------------------------------------------
 
 console.log('repository');
-/** The Chinese plugin card text is the only place Chinese is allowed. */
-const CJK_ALLOWED = new Set(['plugin/locale/zh.json']);
+const CJK_ALLOWED = new Set(['plugin/locale/zh.json', 'plugin/docs/detail.zh.md']);
 const cjkHits = textFiles(ROOT)
   .filter((file) => !CJK_ALLOWED.has(relative(ROOT, file).split(sep).join('/')))
   .flatMap((file) =>
@@ -265,7 +330,7 @@ const cjkHits = textFiles(ROOT)
   );
 check(
   cjkHits.length === 0,
-  `no Chinese characters or full-width punctuation outside plugin/locale/zh.json${cjkHits.length ? ` (found: ${cjkHits.slice(0, 10).join(', ')}${cjkHits.length > 10 ? ', ...' : ''})` : ''}`,
+  `no Chinese characters or full-width punctuation outside allowed zh files${cjkHits.length ? ` (found: ${cjkHits.slice(0, 10).join(', ')}${cjkHits.length > 10 ? ', ...' : ''})` : ''}`,
 );
 
 // ---- summary -----------------------------------------------------------------

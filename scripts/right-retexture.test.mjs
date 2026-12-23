@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { registerRetextureRemote } from '../plugin/retexture.js'
 import { workspaceApprovalId } from '../plugin/workspace.js'
+import { normalizeMockTripoCommand } from './cli-command-helper.mjs'
 
 const sourceTaskId = '2121a32d-4b39-45c2-b54a-591bca03d317'
 const childTaskId = 'af61d0ac-45bb-4b82-8acd-0d41732987ec'
@@ -55,7 +56,8 @@ async function fixture(t, { approve = approveQuestion, output = { task_id: child
       userQuestions: { async ask(request) { calls.approvals.push(request); return await approve(request) } },
       shell: {
         resolve: spec => spec,
-        async execute({ command }) {
+        async execute({ command: rawCommand }) {
+          const command = normalizeMockTripoCommand(rawCommand)
           let data
           if (command.startsWith('tripo whoami ')) {
             data = identity

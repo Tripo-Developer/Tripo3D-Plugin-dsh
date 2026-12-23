@@ -24,6 +24,24 @@ structure. Always pass `-o` pointing at wherever the project keeps its art. `-o`
 the parent directory (see `tripo-3d`), so move the files to their final location
 afterwards if the user named a specific path.
 
+## Auto-detect local engine, DCC and 3D-printing workspace context
+
+Before choosing `face_limit`, `pbr`, rig `--spec` or export format, inspect the current
+workspace root for existing project markers and align your plan automatically:
+
+| detected marker in workspace | target pipeline | recommended defaults (confirm in plan before spending) |
+| --- | --- | --- |
+| `ProjectSettings/ProjectVersion.txt` + `Packages/manifest.json` | Unity (URP / HDRP / Built-in) | `P2`, `FBX` (`pivot_to_center_bottom=true`), `--spec unity` for humanoid rigs; enable `-p pbr=true` only when URP Lit / HDRP Lit materials are requested |
+| `*.uproject` | Unreal Engine 5 | `P2` (or `H3.5` for Nanite static hero meshes), `FBX`, `--spec unreal` (v3.0 rig), `scale_factor` / `pivot_to_center_bottom=true` |
+| `project.godot` | Godot 4 | `P2`, `GLB` (`-p compress=geometry` optional), `face_limit` matched to mobile/desktop target |
+| `package.json` with `three`, `@react-three/fiber` or `babylonjs` | WebGL / Three.js | `P2`, `GLB` (`-p compress=geometry`), keep triangle budget lean (`3000–20000`) |
+| `*.blend` or Blender Python scripts | Blender / DCC handoff | `P2` with `-p quad=true` (`FBX`, `fbx_preset=blender`) for subdivision editing, or `H3.5` for high-detail sculpt base; compose with Blender tools/plugins in DSH when available |
+| `*.3mf`, PrusaSlicer / Bambu / Orca configs | 3D printing | `H3.5` or `P2` with `-p texture=false -p pbr=false -p auto_size=true`, export `STL` or `3MF` (`flatten_bottom=true`) |
+
+When composing multi-plugin pipelines in DSH Creator Mode, sibling plugins can invoke
+`ctx.tripo` (`models`, `account`, `balance`, `plan`, `task`, `signIn`, `run`) directly
+via `inject: ['tripo']` without spawning raw shell scripts.
+
 ## Choose topology and geometry for the intended use
 
 Consider P series first for real-time, editable game assets on every platform.
@@ -62,8 +80,13 @@ Check the selected model's capabilities against the project budget:
 - **P1** (`--model tripo-p1`, 50–20000 faces) — an optional lower cost alternative
   (30–50 generation credits), used only when the user names it or picks it.
   A small budget or low-poly style alone does not force this version; no quads.
-- **H v3.1** (`--model tripo-v3.1`) — select for dense source geometry, budgets
-  beyond P2's limits, or `smart_low_poly`, `generate_parts` and `geometry_quality`,
+- **H3.5** (`--model tripo-v3.5` / `--model H3.5`, wire `v3.5-20261108`) — flagship dense
+  geometry model with `-p upscale=true` for low-resolution reference images, `geometry_quality=detailed`
+  (+15 credits) and `generate_parts` (+30 credits); strips `quad` and `smart_low_poly`.
+  Note: `/v3/animations/rig` requires input meshes `<= 100,000` faces and `<= 150 MB`, so
+  decimate dense H3.5/H3.1 meshes before rigging.
+- **H v3.1** (`--model tripo-v3.1`) — select for dense source geometry with `quad` or
+  `smart_low_poly`, budgets beyond P2's limits, or `generate_parts` and `geometry_quality`,
   which P1/P2 do not support. `smart_low_poly` uses 500–20000 tri / 500–10000 quad;
   a dense source can instead be reduced into LODs (next section).
 

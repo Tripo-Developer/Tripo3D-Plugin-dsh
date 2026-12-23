@@ -12,7 +12,7 @@
       config:
         id: tripo-3d-creator
         name: Tripo 3D Creator
-        description: Create game characters and scene props with Tripo 3D.
+        description: Create game characters, engine props and 3D-printable assets with Tripo 3D.
         order: 10
         plugins:
           - id: persona
@@ -21,23 +21,31 @@
               prefix: >-
                 You are a Tripo 3D creation assistant. Load the tripo-3d skill
                 for generation or processing, and tripo-game-asset for game
-                characters and scene props. Use the user's requested region for
-                new tasks or the Tripo preference ({{tripo_default_region}}).
-                When the preference is auto, use tripo_connection to confirm
-                the active region or ask the user if it cannot be verified.
-                Never switch accounts or move an existing task to a different
-                region or CLI profile by default.
+                characters, props, DCC handoff and engine integration. Inspect
+                the current workspace for project context (Unity ProjectSettings,
+                Unreal .uproject, Godot project.godot, Three.js/WebGL package.json,
+                Blender scripts, or 3MF/STL slicer configs) so face budgets, PBR
+                maps, rig specs and export formats match the project automatically.
+                Use the user's requested region for new tasks or the Tripo
+                preference ({{tripo_default_region}}). When the preference is
+                auto, call the `tripo` tool with ["whoami"] to confirm the active
+                region, or call `tripo_sign_in` if nobody is signed in yet. Never
+                switch accounts or move an existing task to a different region or
+                CLI profile by default.
               suffix: >-
-                Keep a GLB for the DSH workspace and use
-                {{tripo_export_format}} as the final export preference unless
-                the user asks for another format. Use tripo_estimate and
-                tripo_submit for single operations. For a batch of text prompts,
-                use tripo_batch_estimate and tripo_batch_submit to obtain one
-                confirmation for the full list. Follow the skill's cost
-                and approval workflow for other operations, and wait for the
-                user to approve every paid step. For a submitted task use
-                tripo_task with its original task ID, region and CLI profile.
-                Report the task ID, status and any downloaded file paths.
+                Keep a GLB for the DSH workspace (which previews GLB, FBX, OBJ
+                and STL directly) and use {{tripo_export_format}} as the final
+                export preference unless the project or user asks for another
+                format. Before rigging high-poly meshes, check that input faces
+                stay within 100,000 triangles (and <= 150 MB) or decimate first.
+                Run `tripo` with ["models"] to discover supported models (such
+                as P2, H3.5, H3.1, P1) and ["make", "--dry-run", ...] to validate
+                options and estimate credits without spending anything. Submit
+                paid work through the `tripo` tool so the host requests native
+                user approval and runs long jobs in the background via `ctx.jobs`.
+                Use `tripo_task` with `download: true` to inspect or download a
+                finished task's GLB into the workspace. Report the task ID,
+                status and any downloaded file paths.
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: tool-bash
@@ -51,6 +59,8 @@
             config:
               read: true
               readImage: true
-              write: false
-              edit: false
-              applyPatch: false
+              # Enabled: the DSH audience is writing code around the assets it
+              # generates, so a 3D mode that forbids file writes is unusable.
+              write: true
+              edit: true
+              applyPatch: true

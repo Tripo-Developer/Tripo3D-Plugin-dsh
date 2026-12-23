@@ -2,10 +2,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { hasActiveTripoJobs } from './jobs.js'
 import { inspectTask, tripoAccountFingerprint } from './task.js'
 import {
-  batchSubmitToolName, batchToolName, parseTaskReceipt, readBatchReceipts, readTaskReceipt,
-  submitToolName, taskRecoveryEndpoint, taskRecoveryKey, taskToolName,
+  batchSubmitToolName, batchToolName, isTaskModelPath, latestTaskReceipt, parseTaskReceipt, passthroughToolName,
+  readBatchReceipts, readPassthroughReceipts, readTaskReceipt, submitToolName, taskRecoveryEndpoint,
+  taskRecoveryKey, taskToolName,
 } from './workspace.js'
 
 const maxTasks = 8
@@ -22,9 +24,13 @@ function recoveryDirectory(dshEnv, sessionId) {
   return join(home, 'tripo-task-recovery-v1', owner)
 }
 
-function recoveryReceipt({ taskId, region, profile, status, progress, errorCode, seq }) {
+let storageEpoch = 0
+
+function recoveryReceipt({ taskId, region, profile, status, progress, modelPath, errorCode, seq }) {
   return { taskId, region, ...(profile ? { profile } : {}), status,
-    ...(progress !== undefined ? { progress } : {}), ...(errorCode ? { errorCode } : {}),
+    ...(progress !== undefined ? { progress } : {}),
+    ...(modelPath !== undefined && status === 'success' && isTaskModelPath(modelPath, taskId) ? { modelPath } : {}),
+    ...(errorCode ? { errorCode } : {}),
     ...(seq !== undefined ? { seq } : {}) }
 }
 
@@ -40,13 +46,14 @@ async function saveReceipt(path, receipt, accountFingerprint) {
 
 export async function recordSubmittedTask(query, receipt, account) {
   const accountFingerprint = tripoAccountFingerprint(account?.marker, account?.base)
-  if (!accountFingerprint || !parseTaskReceipt(receipt) || !isPending(receipt)) return
+  if (!accountFingerprint || !parseTaskReceipt(receipt) || (!isPending(receipt) && !isTerminal(receipt))) return
   const directory = recoveryDirectory(query.dshEnv, query.session.id)
   if (!directory) return
   const filename = `${Date.now().toString(36)}-${receipt.taskId.toLowerCase()}-${receipt.region}-${receipt.profile ?? 'env'}.json`
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 })
     await saveReceipt(join(directory, filename), receipt, accountFingerprint)
+    storageEpoch += 1
   } catch {
     // Keep the confirmed remote task available in the normal DSH tool receipt.
   }
@@ -94,6 +101,7 @@ function readRecoveryHistory(session, entries) {
     const { message } = event.data
     const name = calls.get(message.toolCallId)
     const receipts = name === batchToolName || name === batchSubmitToolName ? readBatchReceipts(message.content)
+      : name === passthroughToolName ? readPassthroughReceipts(message.content)
       : name === submitToolName || name === taskToolName ? [readTaskReceipt(message.content)] : []
     for (const result of receipts) {
       if (!result || (!isPending(result) && !isTerminal(result))) continue
@@ -117,13 +125,14 @@ export function registerTaskRecovery(ctx, { intervalMs = 8_000, maxAttempts = 8,
   function start(agent) {
     const session = agent.session
     if (session.header.origin === 'subagent') return { tasks: [], polling: false }
-    let state = states.get(agent)
+    let state = states.get(session)
     if (!state) {
-      state = { tasks: new Map(), tried: new Set(), cursor: -1 }
-      states.set(agent, state)
+      state = { tasks: new Map(), tried: new Set(), cursor: -1, storageEpoch: -1 }
+      states.set(session, state)
     }
-    if (!state.controller && state.cursor !== session.seq) {
+    if (!state.controller && (state.cursor !== session.seq || state.storageEpoch !== storageEpoch)) {
       state.cursor = session.seq
+      state.storageEpoch = storageEpoch
       const controller = new AbortController()
       state.controller = controller
       running.add(controller)
@@ -133,7 +142,7 @@ export function registerTaskRecovery(ctx, { intervalMs = 8_000, maxAttempts = 8,
         running.delete(controller)
       })
     }
-    return { tasks: [...state.tasks.values()], polling: Boolean(state.controller) }
+    return { tasks: [...state.tasks.values()], polling: Boolean(state.controller) || hasActiveTripoJobs(session.id) }
   }
 
   async function recover(agent, state, signal) {
@@ -145,8 +154,9 @@ export function registerTaskRecovery(ctx, { intervalMs = 8_000, maxAttempts = 8,
     const previous = state.tasks
     state.tasks = new Map(candidates.map(({ key, receipt }) => {
       const observed = previous.get(key)
-      return [key, observed && (observed.seq ?? -1) >= (receipt.seq ?? -1) && !isTerminal(receipt) ? observed : receipt]
+      return [key, observed ? latestTaskReceipt(observed, receipt, true) : receipt]
     }))
+    if (hasActiveTripoJobs(session.id)) return
     let pending = candidates.filter(({ key, receipt }) => isPending(receipt) && !state.tried.has(key))
     for (let attempt = 0; attempt < maxAttempts && pending.length; attempt++) {
       if (attempt > 0) await delay(intervalMs, undefined, { signal, ref: false })
@@ -172,7 +182,7 @@ export function registerTaskRecovery(ctx, { intervalMs = 8_000, maxAttempts = 8,
   ctx.on('agent/created', ({ agent, source }) => {
     if (source === 'resume') start(agent)
   })
-  ctx.on('agent/disposed', ({ agent }) => states.get(agent)?.controller?.abort())
+  ctx.on('agent/disposed', ({ agent }) => states.get(agent.session)?.controller?.abort())
   ctx.effect(() => () => {
     for (const controller of running) controller.abort()
   })
@@ -184,12 +194,15 @@ export function registerTaskRecoveryRemote(ctx, recovery) {
   const handler = {
     async resume(sessionId, signal) {
       signal.throwIfAborted()
+      const activeJob = hasActiveTripoJobs(sessionId)
       const directory = recoveryDirectory(ctx.shellEnv.collect({ signal }), sessionId)
-      if (!directory || !(await stat(directory).catch(() => undefined))?.isDirectory()) return { tasks: [], polling: false }
+      if (!directory || !(await stat(directory).catch(() => undefined))?.isDirectory()) {
+        return { tasks: [], polling: activeJob }
+      }
       signal.throwIfAborted()
       const { agent } = await ctx.sessionController.resolveAgent(sessionId)
       signal.throwIfAborted()
-      return agent ? recovery.start(agent) : { tasks: [], polling: false }
+      return agent ? recovery.start(agent) : { tasks: [], polling: activeJob }
     },
   }
   handler.typertRemote = { service: handler, serviceKey: service, namespace }

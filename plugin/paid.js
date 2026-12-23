@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { batchLedger, maxTasks } from './batch.js'
+import { startSubmittedTaskJob } from './jobs.js'
 import { recordSubmittedTask } from './resume.js'
-import { createTripoQuery, resolveTripoProfile, runTripo, tripoAccountFingerprint } from './task.js'
+import { createTripoQuery, discoverCliDefaultModel, resolveTripoProfile, runTripo, tripoAccountFingerprint } from './task.js'
 import {
   batchSubmitToolName, estimateToolName, isRetargetPreset, isRetargetRigModel, isTaskId, isTaskProfile,
   retargetPresets, rigBodyTypes, rigModelForBody, submitToolName, taskRegions,
@@ -10,7 +11,7 @@ import {
 
 const quoteLifetime = 10 * 60_000
 const operations = ['generate', 'rig', 'texture']
-const generationModels = ['tripo-v3.1', 'tripo-p2']
+const modelIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const endpoints = {
   generate: '/v3/generation/text-to-model',
   rig: '/v3/animations/rig',
@@ -35,13 +36,14 @@ function plannedOperation(input) {
     throw new Error('Choose a Tripo operation and region, and use a prompt of at most 1000 characters.')
   }
   if (operation === 'generate') {
-    const model = input.model ?? 'tripo-p2'
-    if (!prompt || taskId !== undefined || bodyType !== undefined || !generationModels.includes(model)
+    const model = input.model ?? discoverCliDefaultModel('3d-generation')
+    if (!prompt || taskId !== undefined || bodyType !== undefined
+      || (model !== undefined && (typeof model !== 'string' || !modelIdPattern.test(model)))
       || (input.texture !== undefined && typeof input.texture !== 'boolean')) {
-      throw new Error('Text generation needs a prompt, tripo-v3.1 or tripo-p2, and an optional texture choice.')
+      throw new Error('Text generation needs a prompt, an optional model id the Tripo CLI accepts, and an optional texture choice.')
     }
     const texture = input.texture ?? true
-    const args = ['make', '--model', model, '-p', `texture=${texture}`, '-p', 'pbr=false', '--no-wait', ...cliFlags]
+    const args = ['make', ...(model ? ['--model', model] : []), '-p', `texture=${texture}`, '-p', 'pbr=false', '--no-wait', ...cliFlags]
     return { operation, region, profile, prompt, texture, prepare: [...args, '--dry-run', '--', prompt], submit: [...args, '--', prompt] }
   }
   if (!isTaskId(taskId) || input.model !== undefined || input.texture !== undefined) {
@@ -65,7 +67,8 @@ function plannedOperation(input) {
     }
   }
   if (bodyType !== undefined) throw new Error('Texture does not take a rig body type.')
-  const args = ['model', 'texture', '--model', 'v3.5', '--texture-quality', 'standard', '-p', 'pbr=false', '--no-wait', ...cliFlags]
+  const textureModel = discoverCliDefaultModel('texture') ?? 'auto'
+  const args = ['model', 'texture', '--model', textureModel, '--texture-quality', 'standard', '-p', 'pbr=false', '--no-wait', ...cliFlags]
   if (prompt !== undefined) args.push('-p', `texture_prompt=${JSON.stringify({ text: prompt })}`)
   return { operation, region, profile, taskId, ...(prompt ? { prompt } : {}), prepare: [...args, '--dry-run', '--', taskId], submit: [...args, '--', taskId] }
 }
@@ -130,7 +133,8 @@ const render = (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
 const string = { type: 'string' }
 const operationSchema = { type: 'string', enum: operations }
 const regionSchema = { type: 'string', enum: taskRegions }
-const generationSchema = { type: 'string', enum: generationModels }
+const generationSchema = { type: 'string',
+  description: 'Generation model id. Omit to use the installed Tripo CLI default, or call `tripo` with ["models"] to discover supported ids at runtime.' }
 const creditsSchema = { type: 'number' }
 const textureSchema = { type: 'boolean' }
 
@@ -254,6 +258,7 @@ export async function dispatchPaidQuote(ctx, pending, { query }) {
 
 export function registerPaidTools(ctx) {
   const quotes = new Map()
+  ctx.effect?.(() => () => quotes.clear())
 
   ctx.tools.register({
     name: estimateToolName,
@@ -285,7 +290,7 @@ export function registerPaidTools(ctx) {
     parameters: { type: 'object', additionalProperties: false, required: ['quoteId'], properties: { quoteId: string } },
     output: {
       schema: { type: 'object', additionalProperties: false, required: ['status'],
-        properties: { status: string, taskId: string, region: regionSchema, profile: string, error: string },
+        properties: { status: string, taskId: string, region: regionSchema, profile: string, jobId: string, error: string },
       }, render,
     },
     async execute({ quoteId }, exec) {
@@ -302,7 +307,11 @@ export function registerPaidTools(ctx) {
       const approval = await approvePaidQuote(ctx, pending, exec)
       if (approval.status !== 'approved') return approval
       const receipt = await dispatchPaidQuote(ctx, pending, approval)
-      if (receipt.status === 'queued') await recordSubmittedTask(approval.query, receipt, approval.account)
+      if (receipt.status === 'queued') {
+        await recordSubmittedTask(approval.query, receipt, approval.account)
+        const jobId = await startSubmittedTaskJob(ctx, approval.query, receipt, exec)
+        if (jobId) return { ...receipt, jobId }
+      }
       return receipt
     },
   })
@@ -367,6 +376,7 @@ async function dispatchBatch(ctx, query, pending, receipt, ledger) {
 
 function registerBatchGenerationTools(ctx) {
   const batches = new Map()
+  ctx.effect?.(() => () => batches.clear())
   const batchIdSchema = { batchId: string }
   const accountSchema = { region: regionSchema, profile: string }
   const costSchema = { estimatedCredits: creditsSchema }
@@ -396,7 +406,9 @@ function registerBatchGenerationTools(ctx) {
       for (const plan of plans) {
         const estimate = await estimateOperation(ctx, query, plan, account)
         // Lock the dated model shown in the approval even if a CLI alias changes afterwards.
-        plan.submit[plan.submit.indexOf('--model') + 1] = estimate.model
+        const modelFlagIdx = plan.submit.indexOf('--model')
+        if (modelFlagIdx >= 0) plan.submit[modelFlagIdx + 1] = estimate.model
+        else plan.submit.splice(1, 0, '--model', estimate.model)
         items.push({ prompt: plan.prompt, texture: plan.texture, ...estimate })
       }
       const estimatedCredits = items.reduce((sum, item) => sum + item.estimatedCredits, 0)

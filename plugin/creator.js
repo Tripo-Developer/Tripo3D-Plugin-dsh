@@ -1,13 +1,14 @@
-import z from '@deepseek-ai/schemastery'
+import z from './dist/schemastery.js'
 import { createTripoQuery, resolveTripoProfile, runTripo } from './task.js'
 import { isTaskProfile, taskRegions } from './workspace.js'
 
 const defaultRegions = ['auto', ...taskRegions]
-const exportFormats = ['GLB', 'FBX', 'OBJ']
+const exportFormats = ['GLB', 'FBX', 'OBJ', 'STL']
 const choices = (values) => z.union(values.map(value => z.const(value)))
 
 export const Config = z.object({
   workspaceDemo: z.boolean().default(false),
+  legacyTools: z.boolean().default(false),
   defaultRegion: choices(defaultRegions).default('auto').volatile(),
   exportFormat: choices(exportFormats).default('GLB').volatile(),
   remoteConnectorRegion: choices(['off', ...taskRegions]).default('off'),

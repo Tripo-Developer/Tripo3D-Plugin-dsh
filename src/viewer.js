@@ -1,14 +1,19 @@
 import {
   AnimationMixer, Box3, DirectionalLight, GridHelper, Group, HemisphereLight, LoadingManager,
-  LoopOnce, LoopRepeat, MathUtils, PerspectiveCamera, Scene, SkeletonHelper, Sphere, Vector3, WebGLRenderer,
+  LoopOnce, LoopRepeat, MathUtils, Mesh, MeshStandardMaterial, PerspectiveCamera, Scene,
+  SkeletonHelper, Sphere, Vector3, WebGLRenderer,
 } from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
+import { FBXLoader } from 'three/addons/loaders/FBXLoader.js'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+import { OBJLoader } from 'three/addons/loaders/OBJLoader.js'
+import { STLLoader } from 'three/addons/loaders/STLLoader.js'
 
 const PLAY_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ShiftLeft', 'ShiftRight', 'Space'])
 const JUMP_SECONDS = 0.65
 const PLAY_RADIUS = 1
+const SAFE_FALLBACK_TEXTURE = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPceO4cAAUAAu6R108yAAAAAElFTkSuQmCC'
 
 function locomotionClips(clips) {
   const walk = clips.find(clip => /walk|march|trot/i.test(clip.name))
@@ -20,6 +25,27 @@ function locomotionClips(clips) {
     run,
     jump: clips.find(clip => /jump|leap/i.test(clip.name)),
   }
+}
+
+function toArrayBuffer(bytes) {
+  if (bytes instanceof ArrayBuffer) return bytes
+  if (ArrayBuffer.isView(bytes)) {
+    return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer
+      : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
+  }
+  throw new TypeError('Expected model bytes as an ArrayBuffer or Uint8Array.')
+}
+
+function detectModelFormat(buffer, explicitFormat) {
+  if (typeof explicitFormat === 'string' && explicitFormat.trim()) {
+    const clean = explicitFormat.trim().replace(/^\./, '').toLowerCase()
+    if (['glb', 'fbx', 'obj', 'stl'].includes(clean)) return clean
+  }
+  if (buffer.byteLength >= 4 && new DataView(buffer).getUint32(0, true) === 0x46546c67) return 'glb'
+  const head = new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 64)))
+  if (head.startsWith('Kaydara FBX Binary') || /^;\s*FBX\b/m.test(head)) return 'fbx'
+  return 'glb'
 }
 
 function validateGlb(bytes) {
@@ -38,9 +64,21 @@ function validateGlb(bytes) {
   }
 }
 
-function releaseScenes(scenes) {
+function ensureFallbackMaterials(root) {
+  root.traverse(object => {
+    if (!object.isMesh) return
+    if (object.geometry && !object.geometry.attributes.normal) {
+      object.geometry.computeVertexNormals()
+    }
+    if (!object.material) {
+      object.material = new MeshStandardMaterial({ color: 0xd4d9e2, roughness: 0.62, metalness: 0.08 })
+    }
+  })
+}
+
+function releaseScenes(scenes, extraDisposables = []) {
   const geometries = new Set()
-  const materials = new Set()
+  const materials = new Set(extraDisposables)
   const textures = new Set()
   const skeletons = new Set()
   const images = new Set()
@@ -54,13 +92,14 @@ function releaseScenes(scenes) {
     })
   }
   for (const material of materials) {
+    if (!material) continue
     for (const value of Object.values(material)) {
       if (value?.isTexture) textures.add(value)
     }
-    material.dispose()
+    material.dispose?.()
   }
   for (const texture of textures) {
-    if (texture.source.data?.close) images.add(texture.source.data)
+    if (texture.source?.data?.close) images.add(texture.source.data)
     texture.dispose()
   }
   for (const image of images) image.close()
@@ -87,13 +126,22 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
   const controls = new OrbitControls(camera, canvas)
   // Orbit changes settle immediately so a snapshot always describes the rendered view.
   controls.enableDamping = false
-  const manager = new LoadingManager()
-  manager.setURLModifier(url => {
-    // The loader creates blob URLs for images stored in GLB buffer views.
+
+  const glbManager = new LoadingManager()
+  glbManager.setURLModifier(url => {
     if (/^(data|blob):/i.test(url)) return url
     throw new Error('This GLB references external resources.')
   })
-  const loader = new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder)
+  const sandboxedMeshManager = new LoadingManager()
+  sandboxedMeshManager.setURLModifier(url => (/^(data|blob):/i.test(url) ? url : SAFE_FALLBACK_TEXTURE))
+
+  const gltfLoader = new GLTFLoader(glbManager).setMeshoptDecoder(MeshoptDecoder)
+  const fbxLoader = new FBXLoader(sandboxedMeshManager)
+  const objLoader = new OBJLoader(sandboxedMeshManager)
+  const stlLoader = new STLLoader(sandboxedMeshManager)
+  const clayMaterial = new MeshStandardMaterial({ color: 0xd8dde6, roughness: 0.68, metalness: 0.06 })
+  const originalMaterials = new Map()
+
   const direction = new Vector3(3, 2, 4).normalize()
   let model
   let bounds
@@ -102,6 +150,7 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
   let disposed = false
   let revision = 0
   let wireframe = false
+  let clay = false
   let skeletonHelper
   let mixer
   let clips = []
@@ -117,7 +166,6 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     frame = requestAnimationFrame(time => {
       frame = undefined
       if (playing || play) {
-        // Limit jumps after the browser suspends frames in a background window.
         const delta = lastFrameTime === undefined ? 0 : Math.min((time - lastFrameTime) / 1000, 0.1)
         lastFrameTime = time
         if (play) stepPlay(delta)
@@ -161,7 +209,6 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     action?.stop()
     action = startAction(clip, loop, !playing)
     lastFrameTime = undefined
-    // Sample the first pose even when playback is paused.
     mixer.update(0)
     render()
   }
@@ -179,7 +226,6 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     loop = enabled
     if (!action) return
     const time = action.time
-    // Reset the loop counter while keeping the pose and pause state.
     action = startAction(action.getClip(), loop, !playing)
     action.time = time
   }
@@ -237,7 +283,6 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     if (event.code !== 'Escape' && !PLAY_KEYS.has(event.code)) return
     event.preventDefault()
     event.stopPropagation()
-    // A held Shift may be reported with the movement key, without its own keydown.
     play.shiftDown = event.shiftKey
     if (event.repeat) return
     if (event.code === 'Escape') {
@@ -314,7 +359,6 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     const limit = Math.max(height * 4, PLAY_RADIUS * 2)
     const pivot = new Group()
     const offset = new Group()
-    // Normalize in the wrapper so neither the saved preview transform nor the authored clips change.
     offset.scale.setScalar(scale)
     box.getCenter(offset.position).setY(box.min.y).multiplyScalar(-scale)
     offset.add(model.scene)
@@ -377,7 +421,6 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     controls.minDistance = Math.min(comparisonBounds.radius * 0.1, viewedDistance)
     controls.maxDistance = Math.max(distance * 8, viewedDistance)
     camera.near = Math.min(comparisonBounds.radius * 0.01, viewedDistance * 0.1)
-    // Keep the reference framing even when a related model has different bounds.
     camera.far = Math.max(controls.maxDistance * 2, controls.maxDistance + controls.target.distanceTo(bounds.center) + bounds.radius)
   }
 
@@ -429,12 +472,29 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     render()
   }
 
-  function setWireframe(enabled) {
-    wireframe = enabled
-    model?.scene.traverse(object => {
+  function applySurfaceStyle() {
+    clayMaterial.wireframe = wireframe
+    if (!model) return
+    model.scene.traverse(object => {
       if (!object.isMesh) return
-      for (const material of [object.material].flat()) material.wireframe = enabled
+      if (!originalMaterials.has(object)) originalMaterials.set(object, object.material)
+      const base = originalMaterials.get(object)
+      for (const mat of [base].flat()) {
+        if (mat) mat.wireframe = wireframe
+      }
+      object.material = clay ? clayMaterial : base
     })
+  }
+
+  function setWireframe(enabled) {
+    wireframe = Boolean(enabled)
+    applySurfaceStyle()
+    render()
+  }
+
+  function setClay(enabled) {
+    clay = Boolean(enabled)
+    applySurfaceStyle()
     render()
   }
 
@@ -457,6 +517,11 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     if (!model) return
     if (play) exitPlay(false)
     setSkeletonVisible(false)
+    for (const [mesh, mat] of originalMaterials.entries()) {
+      mesh.material = mat
+    }
+    const extraDisposables = [...originalMaterials.values()].flat()
+    originalMaterials.clear()
     if (mixer) {
       mixer.removeEventListener('finished', finish)
       mixer.stopAllAction()
@@ -467,9 +532,36 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
       locomotion = undefined
     }
     scene.remove(model.scene)
-    releaseScenes(model.scenes)
+    releaseScenes(model.scenes, extraDisposables)
     model = undefined
     changePlayback(false)
+  }
+
+  async function parseModelBuffer(buffer, kind) {
+    if (kind === 'glb') {
+      validateGlb(buffer)
+      return await gltfLoader.parseAsync(buffer, '')
+    }
+    if (kind === 'fbx') {
+      const root = fbxLoader.parse(buffer, '')
+      ensureFallbackMaterials(root)
+      return { scene: root, scenes: [root], animations: Array.isArray(root.animations) ? root.animations : [] }
+    }
+    if (kind === 'obj') {
+      const rawText = new TextDecoder('utf-8').decode(buffer).replace(/^\s*mtllib\s+.*$/gim, '')
+      const root = objLoader.parse(rawText)
+      ensureFallbackMaterials(root)
+      return { scene: root, scenes: [root], animations: [] }
+    }
+    if (kind === 'stl') {
+      const geometry = stlLoader.parse(buffer)
+      if (!geometry.attributes.normal) geometry.computeVertexNormals()
+      const mesh = new Mesh(geometry, new MeshStandardMaterial({ color: 0xd4d9e2, roughness: 0.62, metalness: 0.08 }))
+      const root = new Group()
+      root.add(mesh)
+      return { scene: root, scenes: [root], animations: [] }
+    }
+    throw new Error(`Unsupported 3D preview format: ${kind}`)
   }
 
   controls.addEventListener('change', render)
@@ -478,11 +570,12 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
   resize()
 
   return {
-    async load(bytes, { view } = {}) {
+    async load(bytes, { view, format } = {}) {
       if (disposed) throw new DOMException('Preview closed.', 'AbortError')
       const loadRevision = ++revision
-      validateGlb(bytes)
-      const loaded = await loader.parseAsync(bytes, '')
+      const buffer = toArrayBuffer(bytes)
+      const resolvedFormat = detectModelFormat(buffer, format)
+      const loaded = await parseModelBuffer(buffer, resolvedFormat)
       if (disposed || loadRevision !== revision) {
         releaseScenes(loaded.scenes)
         throw new DOMException('Preview superseded.', 'AbortError')
@@ -493,7 +586,9 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
       const bones = new Set()
       loaded.scene.traverse(object => {
         if (!object.isMesh) return
-        if (object.isSkinnedMesh) for (const joint of object.skeleton.bones) bones.add(joint)
+        if (object.isSkinnedMesh && object.skeleton?.bones) {
+          for (const joint of object.skeleton.bones) bones.add(joint)
+        }
         const positionCount = object.geometry.attributes.position?.count ?? 0
         const instances = object.isInstancedMesh ? object.count : 1
         vertices += positionCount * instances
@@ -502,7 +597,7 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
       const nextBounds = new Box3().setFromObject(loaded.scene).getBoundingSphere(new Sphere())
       if (!triangles || !Number.isFinite(nextBounds.radius) || nextBounds.radius <= 0) {
         releaseScenes(loaded.scenes)
-        throw new Error('This GLB contains no renderable geometry.')
+        throw new Error('This model contains no renderable geometry.')
       }
 
       removeModel()
@@ -510,17 +605,18 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
       bounds = nextBounds
       comparisonBounds = view ? new Sphere(new Vector3().fromArray(view.reference.center), view.reference.radius) : undefined
       scene.add(model.scene)
-      clips = loaded.animations.filter(clip => clip.tracks.length && Number.isFinite(clip.duration) && clip.duration > 0)
+      clips = (loaded.animations ?? []).filter(clip => clip.tracks.length && Number.isFinite(clip.duration) && clip.duration > 0)
       locomotion = locomotionClips(clips)
       if (clips.length) {
         mixer = new AnimationMixer(model.scene)
         mixer.addEventListener('finished', finish)
         selectClip(0)
       }
-      setWireframe(wireframe)
+      applySurfaceStyle()
       if (view) restoreView(view)
       else reset()
       return {
+        format: resolvedFormat.toUpperCase(),
         triangles,
         vertices,
         boneCount: bones.size,
@@ -531,6 +627,7 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
     captureView,
     reset,
     setWireframe,
+    setClay,
     setSkeletonVisible,
     selectClip,
     setPlaying,
@@ -544,6 +641,7 @@ export function createGlbViewer(host, { onPlaybackChange, onPlayModeChange } = {
       controls.removeEventListener('change', render)
       controls.dispose()
       removeModel()
+      clayMaterial.dispose()
       renderer.dispose()
       renderer.forceContextLoss()
       canvas.remove()
