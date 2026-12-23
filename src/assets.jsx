@@ -4,7 +4,7 @@ import { startCreatorSession } from './creator.jsx'
 
 const panel = 'tripo-assets'
 
-async function readAssets(events, sessionId, beforeSeq, throughSeq, signal) {
+async function readAssets(events, getResume, sessionId, rowTime, beforeSeq, throughSeq, signal) {
   const request = { address: { kind: 'session', sessionId }, maxMessages: 25 }
   if (beforeSeq !== undefined) Object.assign(request, { beforeSeq, throughSeq })
   const reply = await events(request, signal)
@@ -12,14 +12,31 @@ async function readAssets(events, sessionId, beforeSeq, throughSeq, signal) {
   if (!reply.ok) throw new Error('Session history is unavailable.')
   const { records, hasMore, cursor } = reply.value
   const firstSeq = records[0]?.event?.seq
+  const merged = new Map()
+  for (const receipt of readAssetHistory(records)) {
+    merged.set(taskRecoveryKey(receipt), { ...receipt, sessionId })
+  }
+  const resume = beforeSeq === undefined && typeof getResume === 'function' ? getResume() : undefined
+  if (typeof resume === 'function') {
+    const recovered = await resume(sessionId, signal).catch(() => null)
+    signal.throwIfAborted()
+    if (recovered?.ok && Array.isArray(recovered.value?.tasks)) {
+      for (const receipt of recovered.value.tasks) {
+        const key = taskRecoveryKey(receipt)
+        if (receipt?.status === 'success' && receipt.modelPath && !merged.has(key)) {
+          merged.set(key, { ...receipt, sessionId, time: Number.isFinite(rowTime) ? rowTime : 0 })
+        }
+      }
+    }
+  }
   return {
-    assets: readAssetHistory(records).map(receipt => ({ ...receipt, sessionId })),
+    assets: [...merged.values()],
     beforeSeq: hasMore && firstSeq !== undefined && (beforeSeq === undefined || firstSeq < beforeSeq) ? firstSeq : undefined,
     throughSeq: throughSeq ?? cursor,
   }
 }
 
-function AssetPage({ catalog, events, openAsset, create, t }) {
+function AssetPage({ catalog, events, getResume, openAsset, create, t }) {
   const { ids, byId } = useSyncExternalStore(catalog.subscribe, catalog.getSnapshot)
   const sessions = ids.map(id => byId[id]).filter(row => row && !row.blank && row.origin !== 'subagent')
   const [selected, setSelected] = useState('')
@@ -41,7 +58,9 @@ function AssetPage({ catalog, events, openAsset, create, t }) {
       let page
       for (const sessionId of targets) {
         try {
-          page = await readAssets(events, sessionId, undefined, undefined, signal)
+          const row = byId[sessionId]
+          const rowTime = row?.updatedAt ?? row?.createdAt ?? 0
+          page = await readAssets(events, getResume, sessionId, rowTime, undefined, undefined, signal)
           assets.push(...page.assets)
         } catch {
           if (signal.aborted) return
@@ -60,7 +79,9 @@ function AssetPage({ catalog, events, openAsset, create, t }) {
     const { beforeSeq, throughSeq } = pageRequest
     async function next() {
       try {
-        const page = await readAssets(events, filter, beforeSeq, throughSeq, controller.signal)
+        const row = byId[filter]
+        const rowTime = row?.updatedAt ?? row?.createdAt ?? 0
+        const page = await readAssets(events, getResume, filter, rowTime, beforeSeq, throughSeq, controller.signal)
         setLoaded(previous => {
           const existing = new Set(previous.assets.map(taskRecoveryKey))
           return { ...previous, assets: [...previous.assets, ...page.assets.filter(asset => !existing.has(taskRecoveryKey(asset)))], page, pageFailed: false }
@@ -118,7 +139,7 @@ function AssetPage({ catalog, events, openAsset, create, t }) {
   </section>
 }
 
-export function registerAssetLibrary(ctx, namespace, openWorkspace) {
+export function registerAssetLibrary(ctx, namespace, openWorkspace, getResume) {
   const mounted = ctx.sidebarRight.mounted
   let cancel = () => {}
   ctx.effect(() => () => cancel())
@@ -149,8 +170,11 @@ export function registerAssetLibrary(ctx, namespace, openWorkspace) {
   const t = ctx.locale.bind(namespace)
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main', key: panel, locale: namespace, inject: () => ({
-      catalog: ctx.sessions.list, events: (request, signal) => ctx.remote.session.events(request, signal),
-      openAsset, create: (t, template) => startCreatorSession(ctx.uiWorkspace, t, template),
+      catalog: ctx.sessions.list,
+      events: (request, signal) => ctx.remote.session.events(request, signal),
+      getResume,
+      openAsset,
+      create: (t, template) => startCreatorSession(ctx.uiWorkspace, t, template),
     }),
   }, AssetPage))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({

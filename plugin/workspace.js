@@ -90,11 +90,13 @@ export const previewModelExtensions = Object.freeze(['glb', 'fbx', 'obj', 'stl']
 
 function validatePendingLogin(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('Invalid pending Tripo sign-in.')
-  if (value.status !== 'waiting_for_approval' || !taskRegions.includes(value.region)
+  const isLogged = value.status === 'logged_in'
+  const isWaiting = value.status === 'waiting_for_approval'
+  if ((!isWaiting && !isLogged) || !taskRegions.includes(value.region)
     || (value.profile !== undefined && !isTaskProfile(value.profile))
     || typeof value.verification_url !== 'string' || !value.verification_url.startsWith('https://')
     || typeof value.user_code !== 'string'
-    || !Number.isFinite(value.expires_in) || value.expires_in <= 0) {
+    || !Number.isFinite(value.expires_in) || (isWaiting ? value.expires_in <= 0 : value.expires_in < 0)) {
     throw new TypeError('Invalid pending Tripo sign-in payload.')
   }
   return value
@@ -104,6 +106,7 @@ const accountStatusCodec = recoveryCodec('AccountStatus', value => {
   if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.connected !== 'boolean'
     || (value.region !== undefined && !taskRegions.includes(value.region))
     || (value.source !== undefined && !['env', 'profile'].includes(value.source))
+    || (value.hasStoredProfile !== undefined && typeof value.hasStoredProfile !== 'boolean')
     || (value.profile !== undefined && !isTaskProfile(value.profile))
     || (value.maskedKey !== undefined && (typeof value.maskedKey !== 'string' || /^tsk_[A-Za-z0-9_-]{12,}$/.test(value.maskedKey)))
     || (value.balance !== undefined && !Number.isFinite(value.balance))

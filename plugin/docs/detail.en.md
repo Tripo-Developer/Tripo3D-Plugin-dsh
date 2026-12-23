@@ -5,7 +5,7 @@ Turn text prompts, single concept images or multi-view character sheets into pro
 ## Key Capabilities
 
 - **Zero-Dependency Out-of-the-Box Runtime**: Ships a self-contained `tripo-cli` runtime and an on-demand lazy 3D viewer chunk. Works immediately inside DSH's default `workspace-write` sandbox without global CLI installs.
-- **Full Generation & Post-Processing Pipeline**: Supports `P2` (editable topology default), `H3.5` (high-detail geometry and low-res input upscaling), `H3.1` and `P1` fast low-poly generation, plus standalone `v3.5` retexturing, `v4.0` smart retopology/decimation, `v2.0` part segmentation, auto-rigging (up to 100,000 faces) and animation retargeting.
+- **Full Generation & Post-Processing Pipeline**: Supports `P2` (editable topology default), `H3.5` (high-detail geometry and low-res input upscaling), `H3.1` and `P1` fast low-poly generation, plus standalone `v3.5` retexturing, `v3.0` smart retopology/decimation (`smart_uv=true`), `v2.0` part segmentation, auto-rigging (up to 100,000 faces) and animation retargeting.
 - **Interactive Multi-Format 3D Studio**: Preview `GLB`, `FBX`, `OBJ` and `STL` files directly in the right-sidebar `Tripo 3D` panel or file tree with Textured / Clay / Wireframe modes, skeleton joint inspection, clip playback and `WASD` third-person play mode.
 - **Workspace Engine Awareness & Creator Mode Service**: Automatically aligns polygon budgets, PBR maps and export formats with local Unity, Unreal, Godot, Three.js, Blender or 3D-printing projects, and exposes the public `ctx.tripo` Cordis service for Creator Mode composition.
 

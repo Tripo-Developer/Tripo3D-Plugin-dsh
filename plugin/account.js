@@ -37,6 +37,7 @@ export function registerAccountRemote(ctx, config, options = {}) {
         region,
         profile: input?.profile,
         runner: options.runner,
+        signal,
       })
     },
     async saveKey(input, signal) {
@@ -53,6 +54,8 @@ export function registerAccountRemote(ctx, config, options = {}) {
       signal?.throwIfAborted?.()
       return await signOutHostTripoAccount({
         profile: input?.profile,
+        runner: options.runner,
+        signal,
       })
     },
   }

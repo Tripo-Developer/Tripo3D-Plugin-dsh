@@ -5,7 +5,8 @@ import { readTaskRecoveryEntry } from './resume.js'
 import { createTripoQuery, inspectTask, resolveTripoProfile, runTripo, tripoAccountFingerprint } from './task.js'
 import {
   batchSubmitToolName, batchToolName, isRetargetPreset, isRetargetRigModel, isTaskId, latestTaskReceipt, parseTaskReceipt,
-  readBatchReceipts, readTaskReceipt, retargetPresets, rigBodyTypes, submitToolName, taskRecoveryKey, taskToolName, validateTextureSelection,
+  passthroughToolName, readBatchReceipts, readPassthroughReceipts, readTaskReceipt, retargetPresets, rigBodyTypes,
+  submitToolName, taskRecoveryKey, taskToolName, validateTextureSelection,
 } from './workspace.js'
 
 const empty = { versions: [] }
@@ -132,6 +133,7 @@ function historyReceipt(session, input) {
       const { message } = event.data
       const name = calls.get(String(message.source?.callId ?? message.toolCallId))
       const matches = name === batchToolName || name === batchSubmitToolName ? readBatchReceipts(message.content)
+        : name === passthroughToolName ? readPassthroughReceipts(message.content)
         : name === taskToolName || name === submitToolName ? [readTaskReceipt(message.content)] : []
       for (const receipt of matches) {
         if (receipt && taskRecoveryKey(receipt) === key) best = latestTaskReceipt(best, publicReceipt({ ...receipt, seq: event.seq }))
@@ -174,13 +176,19 @@ async function findSource(query, input, groups, exact = false) {
         ...input, sourceTaskId: source.taskId, region: source.region, profile: source.profile,
       }))
       if (legacy?.modelPath) return { ...legacy, accountFingerprint: group.accountFingerprint }
+      const recovered = await readTaskRecoveryEntry(query, source)
+      if (recovered?.accountFingerprint === group.accountFingerprint && recovered.receipt?.modelPath) {
+        const checked = await checkLocalPath(query, recovered.receipt)
+        if (checked?.modelPath) return { ...checked, accountFingerprint: group.accountFingerprint }
+      }
     }
     return { ...source, accountFingerprint: group.accountFingerprint }
   }
   if (!input.sourceTaskId) return undefined
   const historical = await checkLocalPath(query, historyReceipt(query.session, input))
   const stored = await readTaskRecoveryEntry(query, { ...input, taskId: input.sourceTaskId })
-  const receipt = historical ? latestTaskReceipt(stored?.receipt, historical) : stored?.receipt
+  const storedReceipt = await checkLocalPath(query, stored?.receipt)
+  const receipt = historical ? latestTaskReceipt(storedReceipt, historical) : storedReceipt
   return receipt ? { ...receipt, ...(stored ? { accountFingerprint: stored.accountFingerprint } : {}) } : undefined
 }
 

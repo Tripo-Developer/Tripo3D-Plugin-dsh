@@ -12,11 +12,11 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
-import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { bundledCli } from './task.js'
+import { bundledCli, extractCliError } from './task.js'
 import { isTaskProfile, taskRegions } from './workspace.js'
 
 const CLI_KEY = 'DSH_TRIPO_CLI'
@@ -103,12 +103,38 @@ function loadHostTripoConfig() {
   }
 }
 
+function hasAnyStoredHostProfiles() {
+  const cfg = loadHostTripoConfig()
+  if (!cfg?.profiles || typeof cfg.profiles !== 'object') return false
+  return Object.values(cfg.profiles).some(entry => typeof entry?.api_key === 'string' && entry.api_key.trim().length > 0)
+}
+
+async function resolveAtomicWriteTarget(candidatePath) {
+  try {
+    const st = await lstat(candidatePath)
+    if (st.isSymbolicLink()) {
+      try {
+        return await realpath(candidatePath)
+      } catch {
+        // Dangling symlink: unlink it so a clean 0600 file can be created in place.
+        await unlink(candidatePath)
+        return candidatePath
+      }
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err
+  }
+  return candidatePath
+}
+
 async function writeHostTripoConfigAtomically(nextConfig) {
   let lastError
-  for (const targetPath of candidateConfigPaths()) {
-    const dir = dirname(targetPath)
-    const tempPath = `${targetPath}.${randomUUID()}.tmp`
+  for (const candidatePath of candidateConfigPaths()) {
+    let tempPath
     try {
+      const targetPath = await resolveAtomicWriteTarget(candidatePath)
+      const dir = dirname(targetPath)
+      tempPath = `${targetPath}.${randomUUID()}.tmp`
       await mkdir(dir, { recursive: true, mode: 0o700 })
       await writeFile(tempPath, `${JSON.stringify(nextConfig, null, 2)}\n`, { mode: 0o600, flag: 'wx' })
       await chmod(tempPath, 0o600).catch(() => {})
@@ -117,16 +143,33 @@ async function writeHostTripoConfigAtomically(nextConfig) {
       return targetPath
     } catch (err) {
       lastError = err
-      await unlink(tempPath).catch(() => {})
+      if (tempPath) await unlink(tempPath).catch(() => {})
     }
   }
   throw lastError ?? new Error('Could not persist Tripo credentials on this host.')
 }
 
-/** Resolve active Tripo credentials on the host (env first, then ~/.tripo/config.json). */
+/**
+ * Resolve active Tripo credentials on the host:
+ * - Explicit `requestedProfile` selects that named profile directly from host config.
+ * - Otherwise `process.env.TRIPO_API_KEY` takes precedence over the active profile.
+ */
 export function readHostTripoCredentials(preferredRegion, requestedProfile) {
+  const cfg = loadHostTripoConfig()
+  if (requestedProfile) {
+    const named = cfg.profiles?.[requestedProfile]
+    if (named && typeof named.api_key === 'string' && named.api_key.trim()) {
+      const region = named.region === 'cn' || named.region === 'ov' ? named.region : preferredRegion
+      return {
+        key: named.api_key.trim(),
+        ...(region === 'cn' || region === 'ov' ? { region } : {}),
+        profile: requestedProfile,
+        source: 'profile',
+      }
+    }
+  }
   const envKey = process.env.TRIPO_API_KEY
-  if (typeof envKey === 'string' && envKey.trim()) {
+  if (typeof envKey === 'string' && envKey.trim() && !requestedProfile) {
     const envRegion = process.env.TRIPO_REGION || preferredRegion
     return {
       key: envKey.trim(),
@@ -134,7 +177,6 @@ export function readHostTripoCredentials(preferredRegion, requestedProfile) {
       source: 'env',
     }
   }
-  const cfg = loadHostTripoConfig()
   const profileName = requestedProfile || process.env.TRIPO_PROFILE || cfg.active_profile || 'default'
   const entry = cfg.profiles?.[profileName]
   if (entry && typeof entry.api_key === 'string' && entry.api_key.trim()) {
@@ -177,8 +219,6 @@ export function tripoCliEnv(dshEnv = {}, requestedProfile) {
   const env = {}
   const key = dshEnv[KEY_KEY]
   const source = dshEnv[SOURCE_KEY]
-  // When an explicit --profile is requested against profile-stored credentials, let
-  // tripo-cli select that named profile rather than overriding it with TRIPO_API_KEY.
   if (typeof key === 'string' && key && !(source === 'profile' && requestedProfile)) {
     env.TRIPO_API_KEY = key
     const region = dshEnv[REGION_KEY]
@@ -200,7 +240,7 @@ function hostCleanEnv(extraEnv = {}) {
   return env
 }
 
-const activeBackgroundChildren = new Set()
+const activeHostChildren = new Set()
 
 function runHostCli(cliPath, args, timeoutMs = 30_000, { background = false, extraEnv, signal } = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
@@ -213,10 +253,8 @@ function runHostCli(cliPath, args, timeoutMs = 30_000, { background = false, ext
       stdio: background ? 'ignore' : ['ignore', 'pipe', 'pipe'],
       detached: false,
     })
-    if (background) {
-      activeBackgroundChildren.add(child)
-      child.unref?.()
-    }
+    activeHostChildren.add(child)
+    if (background) child.unref?.()
     let stdout = ''
     let stderr = ''
     const onAbort = () => {
@@ -236,13 +274,13 @@ function runHostCli(cliPath, args, timeoutMs = 30_000, { background = false, ext
     child.on('error', (err) => {
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
-      activeBackgroundChildren.delete(child)
+      activeHostChildren.delete(child)
       rejectPromise(err)
     })
     child.on('close', (code) => {
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
-      activeBackgroundChildren.delete(child)
+      activeHostChildren.delete(child)
       let data
       try { data = JSON.parse(stdout) } catch {}
       resolvePromise({ exitCode: code ?? 1, stdout, stderr, data })
@@ -252,13 +290,13 @@ function runHostCli(cliPath, args, timeoutMs = 30_000, { background = false, ext
 
 const activeSignIns = new Map()
 
-/** Release any pending background device-login watchers when the plugin disables or unloads. */
+/** Release any in-flight host CLI probes or device-login watchers when the plugin disables or unloads. */
 export function disposeHostSignIns() {
   activeSignIns.clear()
-  for (const child of activeBackgroundChildren) {
+  for (const child of activeHostChildren) {
     try { child.kill('SIGTERM') } catch {}
   }
-  activeBackgroundChildren.clear()
+  activeHostChildren.clear()
 }
 
 export function getPendingSignIn(region, profile) {
@@ -272,8 +310,10 @@ export function getPendingSignIn(region, profile) {
 /**
  * Start a browser device-auth login on the host (outside the sandbox) and poll for
  * completion in the background so ~/.tripo/config.json updates as soon as approved.
+ * Also handles immediate grant redemption (`status: 'logged_in'`) when a pending browser
+ * grant was already approved before a retry/reload.
  */
-export async function signInOnHost({ region, profile: rawProfile, runner } = {}) {
+export async function signInOnHost({ region, profile: rawProfile, runner, signal } = {}) {
   const profile = rawProfile === '' || rawProfile === null ? undefined : rawProfile
   if (!taskRegions.includes(region)) {
     throw new Error('Choose a Tripo site region: "cn" (developers.tripo3d.com) or "ov" (developers.tripo3d.ai).')
@@ -290,10 +330,23 @@ export async function signInOnHost({ region, profile: rawProfile, runner } = {})
     return runHostCli(cliPath, args, timeoutMs, opts)
   })
   const baseArgs = ['login', '--region', region, ...(profile ? ['--profile', profile] : []), '--no-open', '--json']
-  const started = await execCli([...baseArgs, '--no-wait'], 30_000, { background: false })
+  const started = await execCli([...baseArgs, '--no-wait'], 30_000, { background: false, signal })
   const payload = started?.data ?? {}
+  if (started.exitCode === 0 && payload.status === 'logged_in') {
+    const resolvedRegion = taskRegions.includes(payload.region) ? payload.region : region
+    invalidateHostTripoCache()
+    activeSignIns.delete(slotKey)
+    return {
+      status: 'logged_in',
+      region: resolvedRegion,
+      ...(profile ? { profile } : {}),
+      verification_url: topUpUrlForRegion(resolvedRegion),
+      user_code: '',
+      expires_in: 0,
+    }
+  }
   if (started.exitCode !== 0 || typeof payload.verification_url !== 'string' || !payload.verification_url.startsWith('https://')) {
-    throw new Error(payload?.error?.message || 'Tripo CLI could not start browser device sign-in.')
+    throw new Error(extractCliError(payload, 'Tripo CLI could not start browser device sign-in.'))
   }
   const expiresIn = typeof payload.expires_in === 'number' && payload.expires_in > 0 ? payload.expires_in : 600
   const view = {
@@ -328,6 +381,7 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
     throw new Error('Invalid Tripo profile name.')
   }
   invalidateHostTripoCache()
+  const hasStoredProfile = hasAnyStoredHostProfiles()
   const cred = readHostTripoCredentials(regionHint, profile)
   const pending = getPendingSignIn(regionHint, profile)
   const fallbackRegion = cred?.region ?? regionHint ?? pending?.region ?? 'ov'
@@ -336,6 +390,7 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
     return {
       connected: false,
       ...(regionHint ? { region: regionHint } : {}),
+      hasStoredProfile,
       topUpUrl: topUpUrlForRegion(fallbackRegion),
       ...(pending ? { pendingLogin: pending } : {}),
     }
@@ -359,6 +414,7 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
         connected: true,
         region: data.region,
         source: cred.source,
+        hasStoredProfile,
         ...(cred.profile ? { profile: cred.profile } : {}),
         maskedKey: maskTripoApiKey(cred.key),
         balance: data.balance,
@@ -370,10 +426,11 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
       connected: false,
       ...(probeRegion ? { region: probeRegion } : {}),
       source: cred.source,
+      hasStoredProfile,
       ...(cred.profile ? { profile: cred.profile } : {}),
       maskedKey: maskTripoApiKey(cred.key),
       topUpUrl: topUpUrlForRegion(probeRegion ?? 'ov'),
-      error: data?.error?.message || 'Stored Tripo credentials could not be verified.',
+      error: extractCliError(data, 'Stored Tripo credentials could not be verified.'),
       ...(pending ? { pendingLogin: pending } : {}),
     }
   } catch (err) {
@@ -382,10 +439,11 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
       connected: false,
       ...(probeRegion ? { region: probeRegion } : {}),
       source: cred.source,
+      hasStoredProfile,
       ...(cred.profile ? { profile: cred.profile } : {}),
       maskedKey: maskTripoApiKey(cred.key),
       topUpUrl: topUpUrlForRegion(probeRegion ?? 'ov'),
-      error: err instanceof Error ? err.message : 'Could not verify Tripo account status.',
+      error: extractCliError(null, err instanceof Error ? err.message : 'Could not verify Tripo account status.'),
       ...(pending ? { pendingLogin: pending } : {}),
     }
   }
@@ -423,7 +481,7 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
   })
   const data = verify?.data ?? {}
   if (verify.exitCode !== 0 || !taskRegions.includes(data.region) || !Number.isFinite(data.balance)) {
-    throw new Error(data?.error?.message || 'Authentication failed: invalid API key or wrong site region.')
+    throw new Error(extractCliError(data, 'Authentication failed: invalid API key or wrong site region.'))
   }
 
   let existing = {}
@@ -445,58 +503,71 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
   }
   await writeHostTripoConfigAtomically(nextConfig)
   activeSignIns.delete(`${region}:${profile}`)
+
   const envKey = process.env.TRIPO_API_KEY
-  const envOverrides = typeof envKey === 'string' && envKey.trim().length > 0
+  if (typeof envKey === 'string' && envKey.trim()) {
+    const activeEnvState = await inspectHostTripoAccount({ region: data.region, runner, signal })
+    return {
+      ...activeEnvState,
+      hasStoredProfile: true,
+      error: 'Saved profile key to host, while TRIPO_API_KEY in the host environment remains active for default sessions.',
+    }
+  }
   return {
     connected: true,
     region: data.region,
-    source: envOverrides ? 'env' : 'profile',
+    source: 'profile',
+    hasStoredProfile: true,
     profile,
-    maskedKey: maskTripoApiKey(envOverrides ? envKey : trimmed),
+    maskedKey: maskTripoApiKey(trimmed),
     balance: data.balance,
     ...(Number.isFinite(data.frozen) ? { frozen: data.frozen } : {}),
     topUpUrl: topUpUrlForRegion(data.region),
   }
 }
 
-/** Remove stored Host profile credentials and invalidate shellEnv cache. */
-export async function signOutHostTripoAccount({ profile: rawProfile } = {}) {
+/** Remove stored Host profile credentials first, then report remaining active status (e.g. TRIPO_API_KEY env). */
+export async function signOutHostTripoAccount({ profile: rawProfile, runner, signal } = {}) {
   const profile = rawProfile === '' || rawProfile === null ? undefined : rawProfile
   if (profile !== undefined && !isTaskProfile(profile)) {
     throw new Error('Invalid Tripo profile name.')
   }
-  const envKey = process.env.TRIPO_API_KEY
-  if (typeof envKey === 'string' && envKey.trim()) {
-    const envRegion = taskRegions.includes(process.env.TRIPO_REGION) ? process.env.TRIPO_REGION : 'ov'
-    return {
-      connected: true,
-      region: envRegion,
-      source: 'env',
-      maskedKey: maskTripoApiKey(envKey),
-      topUpUrl: topUpUrlForRegion(envRegion),
-      error: 'Credentials come from host environment variable TRIPO_API_KEY.',
-    }
-  }
-  let existing = {}
   const currentPath = hostConfigPath()
+  let hadFile = false
+  let existing = {}
   try {
     existing = normalizeHostConfig(JSON.parse(await readFile(currentPath, 'utf8')))
+    hadFile = true
   } catch {
     invalidateHostTripoCache()
-    return { connected: false, topUpUrl: topUpUrlForRegion('ov') }
   }
   const targetProfile = profile || existing.active_profile || 'default'
-  const profiles = { ...(existing.profiles && typeof existing.profiles === 'object' ? existing.profiles : {}) }
-  delete profiles[targetProfile]
-  const remaining = Object.keys(profiles)
-  const nextConfig = {
-    ...existing,
-    active_profile: remaining[0] ?? 'default',
-    profiles,
+  if (hadFile) {
+    const profiles = { ...(existing.profiles && typeof existing.profiles === 'object' ? existing.profiles : {}) }
+    if (profile) delete profiles[targetProfile]
+    else for (const k of Object.keys(profiles)) delete profiles[k]
+    const remaining = Object.keys(profiles)
+    await writeHostTripoConfigAtomically({
+      ...existing,
+      active_profile: remaining[0] ?? 'default',
+      profiles,
+    })
   }
-  await writeHostTripoConfigAtomically(nextConfig)
   for (const r of taskRegions) activeSignIns.delete(`${r}:${targetProfile}`)
-  return { connected: false, topUpUrl: topUpUrlForRegion('ov') }
+
+  const envKey = process.env.TRIPO_API_KEY
+  if (typeof envKey === 'string' && envKey.trim()) {
+    const activeEnvState = await inspectHostTripoAccount({ runner, signal })
+    return {
+      ...activeEnvState,
+      error: 'Cleared local stored Tripo profile; TRIPO_API_KEY from the host environment remains active.',
+    }
+  }
+  return {
+    connected: false,
+    hasStoredProfile: hasAnyStoredHostProfiles(),
+    topUpUrl: topUpUrlForRegion('ov'),
+  }
 }
 
 /** Host-side browser sign-in tool (`tripo_sign_in`), bypassing sandboxed ~/.tripo EPERM. */
@@ -531,13 +602,15 @@ export function registerTripoSignIn(ctx, config, options = {}) {
       },
       render: (_args, v) => [{
         type: 'text',
-        text: `Open ${v.verification_url} and enter verification code ${v.user_code} (expires in ${Math.max(1, Math.round(v.expires_in / 60))} min). The plugin finishes sign-in automatically once authorized.`,
+        text: v.status === 'logged_in'
+          ? `Signed in to Tripo (${v.region}) using completed browser authorization.`
+          : `Open ${v.verification_url} and enter verification code ${v.user_code} (expires in ${Math.max(1, Math.round(v.expires_in / 60))} min). The plugin finishes sign-in automatically once authorized.`,
       }],
     },
-    async execute(args) {
+    async execute(args, exec) {
       const configured = config?.defaultRegion?.get?.() ?? config?.defaultRegion
       const region = args?.region ?? (taskRegions.includes(configured) ? configured : undefined)
-      return await signInOnHost({ region, profile: args?.profile, runner: options.runner })
+      return await signInOnHost({ region, profile: args?.profile, runner: options.runner, signal: exec?.signal })
     },
   })
 }

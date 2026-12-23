@@ -3,15 +3,15 @@ import en from '../plugin/locale/en.json'
 import zh from '../plugin/locale/zh.json'
 import {
   accountEndpoints, accountRemotePackage, batchSubmitToolName, batchToolName, demoToolName,
-  isDemoTaskId, latestTaskReceipt, previewModelExtensions, readBatchReceipts, readDemoTaskIds,
-  readTaskReceipt, readWorkspaceModel, retargetPresets, submitToolName, taskRecoveryEndpoint,
-  taskRecoveryKey, taskToolName, textureEndpoints, textureRemotePackage, workspaceApprovalId,
-  workspaceModelPath,
+  isDemoTaskId, latestTaskReceipt, passthroughToolName, previewModelExtensions, readBatchReceipts,
+  readDemoTaskIds, readPassthroughReceipts, readTaskReceipt, readWorkspaceModel, retargetPresets,
+  submitToolName, taskRecoveryEndpoint, taskRecoveryKey, taskToolName, textureEndpoints,
+  textureRemotePackage, workspaceApprovalId, workspaceModelPath,
 } from '../plugin/workspace.js'
 import cube from './meshopt-cube.glb'
 import fox from './fox.glb'
 import { registerAssetLibrary } from './assets.jsx'
-import { registerCreatorClient, useTripoAccount } from './creator.jsx'
+import { registerCreatorClient, setTripoAccountApi, useTripoAccount } from './creator.jsx'
 import { FullscreenApproval, ModelOperationForm, motionLabel, useTextureVersions } from './retexture.jsx'
 
 let viewerModule
@@ -27,7 +27,7 @@ const tabId = '@vastai/tripo-dsh/workspace'
 const tabKind = 'tripo-workspace'
 const namespace = 'tripoWorkspace'
 const documentId = '@vastai/tripo-dsh/model'
-const empty = { ids: [], selected: undefined, tasks: new Map() }
+const empty = { ids: [], selected: undefined, tasks: new Map(), recoveryEpoch: 0 }
 const sessions = new Map()
 const listeners = new Set()
 const autoOpenedTasks = new Set()
@@ -66,7 +66,7 @@ function remember(sessionId, taskIds, taskId, receipt, recovered = false) {
     if (latest !== previous) tasks = new Map(tasks).set(key, latest)
   }
   if (ids.length === current.ids.length && selected === current.selected && tasks === current.tasks) return
-  const state = { ids, selected, tasks }
+  const state = { ids, selected, tasks, recoveryEpoch: current.recoveryEpoch ?? 0 }
   sessions.set(sessionId, state)
   try {
     const demoIds = ids.filter(isDemoTaskId)
@@ -74,6 +74,13 @@ function remember(sessionId, taskIds, taskId, receipt, recovered = false) {
   } catch {
     // Navigation remains available without persistence.
   }
+  for (const listener of listeners) listener()
+}
+
+function pokeRecovery(sessionId) {
+  if (!sessionId) return
+  const current = workspaceFor(sessionId)
+  sessions.set(sessionId, { ...current, recoveryEpoch: (current.recoveryEpoch ?? 0) + 1 })
   for (const listener of listeners) listener()
 }
 
@@ -89,14 +96,16 @@ function insertDraftPrompt(inputActions, hasDraft, text) {
 }
 
 function SessionTaskRecovery({ sessionId, resume, openTask }) {
-  const { tasks } = useSyncExternalStore(subscribe, () => workspaceFor(sessionId))
+  const { tasks, recoveryEpoch } = useSyncExternalStore(subscribe, () => workspaceFor(sessionId))
   const pending = [...tasks.values()].filter(task => ['queued', 'running'].includes(task.status)).map(taskRecoveryKey).join(',')
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
     let timer
     let failures = 0
+    let warmupLeft = recoveryEpoch > 0 ? 5 : 0
     async function refresh() {
+      let delay = 5000
       try {
         const reply = await resume(sessionId, signal)
         if (signal.aborted) return
@@ -111,15 +120,21 @@ function SessionTaskRecovery({ sessionId, resume, openTask }) {
           }
         }
         failures = 0
-        if (!reply.value.polling) return
+        if (!reply.value.polling) {
+          if (warmupLeft <= 0) return
+          warmupLeft -= 1
+          delay = 2500
+        } else {
+          warmupLeft = 0
+        }
       } catch {
         if (signal.aborted || ++failures > 2) return
       }
-      timer = setTimeout(refresh, 5000)
+      timer = setTimeout(refresh, delay)
     }
     void refresh()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [sessionId, resume, openTask, pending])
+  }, [sessionId, resume, openTask, pending, recoveryEpoch])
   return null
 }
 
@@ -135,9 +150,16 @@ function ModelPreview({ bytes, format, t, comparisonView }) {
   const [playing, setPlaying] = useState(false)
   const [loop, setLoop] = useState(true)
   const [playMode, setPlayMode] = useState(false)
+  const prefsRef = useRef({ clay: false, wireframe: false, loop: true })
+  prefsRef.current = { clay, wireframe, loop }
 
   useEffect(() => {
     let disposed = false
+    setResult(null)
+    setSkeletonVisible(false)
+    setClipIndex(0)
+    setPlaying(false)
+    setPlayMode(false)
     loadViewer().then(({ createGlbViewer }) => {
       if (disposed) return
       viewer.current = createGlbViewer(container.current, {
@@ -152,7 +174,11 @@ function ModelPreview({ bytes, format, t, comparisonView }) {
       })
       const buffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer
       return viewer.current.load(buffer, { view: comparisonView?.current, format }).then((stats) => {
-        if (!disposed) setResult(stats)
+        if (disposed) return
+        if (prefsRef.current.clay) viewer.current?.setClay?.(true)
+        if (prefsRef.current.wireframe) viewer.current?.setWireframe(true)
+        viewer.current?.setLoop(prefsRef.current.loop)
+        setResult(stats)
       })
     }).catch(() => {
       if (!disposed) setResult('error')
@@ -301,8 +327,8 @@ function taskStatus(task, t) {
   return typeof task.progress === 'number' && task.status === 'running' ? `${label} · ${task.progress}%` : label
 }
 
-function WorkspaceAccountCapsule({ accountApi, t }) {
-  const { loading, status, refresh } = useTripoAccount(accountApi)
+function WorkspaceAccountCapsule({ accountApi: explicitAccountApi, t }) {
+  const { loading, status, accountApi, refresh } = useTripoAccount(explicitAccountApi)
   if (!accountApi) return null
   const topUpUrl = status?.topUpUrl ?? 'https://developers.tripo3d.ai'
   const balanceText = typeof status?.balance === 'number' && Number.isFinite(status.balance)
@@ -594,6 +620,68 @@ function BatchSubmitCard({ block, phase, t, ...props }) {
   </section>
 }
 
+function PassthroughCard({ block, phase, sessionId, openTask, t, ...props }) {
+  const content = phase === 'result' && !block.isError ? block.content : undefined
+  const seq = content ? block.seq : undefined
+  const text = block?.content?.find(part => part.type === 'text')?.text
+  const receipts = content ? readPassthroughReceipts(content) : []
+  let parsed = null
+  if (typeof text === 'string') {
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      parsed = null
+    }
+  }
+  const jobStarted = parsed?.status === 'started'
+
+  useEffect(() => {
+    if (phase !== 'result' || jobStarted) {
+      pokeRecovery(sessionId)
+      return
+    }
+    for (const receipt of readPassthroughReceipts(content)) {
+      const autoKey = `${sessionId}/${taskRecoveryKey(receipt)}`
+      const hadModel = Boolean(workspaceFor(sessionId).tasks.get(taskRecoveryKey(receipt))?.modelPath)
+      remember(sessionId, [receipt.taskId], undefined, { ...receipt, seq })
+      if (receipt.status === 'success' && receipt.modelPath && !hadModel && !autoOpenedTasks.has(autoKey)) {
+        autoOpenedTasks.add(autoKey)
+        openTask?.({ ...receipt, seq })
+      }
+    }
+  }, [phase, jobStarted, content, seq, sessionId, openTask])
+
+  if (phase !== 'result') return <p>{t('loading')}</p>
+  if (receipts.length > 0) {
+    return receipts.map(task => <TaskCard key={task.taskId} phase={phase}
+      block={{ ...block, content: [{ type: 'text', text: JSON.stringify(task) }] }}
+      sessionId={sessionId} openTask={openTask} t={t} {...props} />)
+  }
+  if (jobStarted) {
+    const jobId = parsed.jobId ?? parsed.job_id
+    return <p role="status">{t('status_running')}{jobId ? ` · ${jobId}` : ''}</p>
+  }
+  if (typeof text === 'string' && text.trim()) {
+    return <pre className="tripo-dsh-raw">{text}</pre>
+  }
+  return <p>{t(block.isError ? 'taskFailed' : 'loading')}</p>
+}
+
+function mountRemote(scope, options) {
+  if (typeof scope.remote?.$mount !== 'function') return
+  let active = true
+  let cleanup
+  Promise.resolve(scope.remote.$mount(options)).then(dispose => {
+    if (typeof dispose !== 'function') return
+    if (active) cleanup = dispose
+    else dispose()
+  }).catch(() => {})
+  scope.effect(() => () => {
+    active = false
+    cleanup?.()
+  })
+}
+
 export const inject = ['slots', 'sidebarRight', 'sidebarRightTabs', 'locale', 'remote', 'remote.workspaceFiles']
 
 export async function apply(ctx) {
@@ -601,20 +689,20 @@ export async function apply(ctx) {
     sessions.clear()
     listeners.clear()
     autoOpenedTasks.clear()
+    setTripoAccountApi(undefined)
   })
   ctx.effect(() => ctx.locale.register(namespace, { en: en.workspace, zh: zh.workspace }))
 
-  let currentAccountApi
   if (typeof ctx.remote.$mount === 'function') {
-    ctx.inject(['remote'], scope => scope.remote.$mount({ package: accountRemotePackage, descriptors: accountEndpoints }))
+    ctx.inject(['remote'], scope => mountRemote(scope, { package: accountRemotePackage, descriptors: accountEndpoints }))
     ctx.inject(['remote.tripoAccount'], scope => {
-      currentAccountApi = scope.remote.tripoAccount
+      setTripoAccountApi(scope.remote.tripoAccount)
       scope.effect(() => () => {
-        if (currentAccountApi === scope.remote.tripoAccount) currentAccountApi = undefined
+        setTripoAccountApi(undefined)
       })
     })
   }
-  registerCreatorClient(ctx, namespace, () => currentAccountApi)
+  registerCreatorClient(ctx, namespace)
 
   ctx.effect(() => ctx.sidebarRightTabs.register({ id: tabId, kind: tabKind, title: () => 'Tripo 3D' }))
   ctx.effect(() => {
@@ -661,6 +749,7 @@ export async function apply(ctx) {
       .tripo-dsh-approval::backdrop { background: rgb(0 0 0 / 40%); }
       .tripo-dsh-assets { width: min(100%, 850px); margin-inline: auto; }
       .tripo-dsh-asset-list { list-style: none; padding: 0; }
+      .tripo-dsh-raw { margin: 0; padding: 8px; border-radius: 6px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); white-space: pre-wrap; word-break: break-word; font-size: 12px; max-height: 240px; overflow: auto; }
       :is(.tripo-dsh-panel, .tripo-dsh-result, .tripo-dsh-header) button { padding: 5px 9px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); border-radius: 6px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
       :is(.tripo-dsh-panel, .tripo-dsh-result, .tripo-dsh-header) button:focus-visible { outline: 2px solid var(--dsw-alias-link, #5472ff); outline-offset: 2px; }
       .tripo-dsh-panel button[aria-pressed="true"] { border-color: var(--dsw-alias-link, #5472ff); }
@@ -677,9 +766,10 @@ export async function apply(ctx) {
     const key = receipt ? taskRecoveryKey(receipt) : taskId ?? state.selected
     ctx.sidebarRight.openTab(tabKind, { params: { taskId: state.tasks.get(key)?.taskId ?? key, taskKey: key } })
   }
+  let currentTaskResume
   ctx.inject(['sessions', 'uiWorkspace', 'remote.session'], scope => registerAssetLibrary(scope, namespace, asset => {
     open(asset.sessionId, [asset.taskId], asset.taskId, asset)
-  }))
+  }, () => currentTaskResume))
   ctx.inject(['documentPreviews'], scope => {
     scope.effect(() => scope.documentPreviews.register({
       id: documentId,
@@ -702,24 +792,24 @@ export async function apply(ctx) {
     name: tabSlot, key: tabId, locale: namespace, inject: (sessionId) => ({
       sessionId,
       textureApi,
-      accountApi: currentAccountApi,
       readFile: (path, options, signal) => scope.remote.workspaceFiles.readBytes(sessionId, path, options, signal),
     }),
   }, Workspace))
   if (typeof ctx.remote.$mount === 'function') {
-    ctx.inject(['remote'], scope => scope.remote.$mount({ package: textureRemotePackage, descriptors: textureEndpoints }))
+    ctx.inject(['remote'], scope => mountRemote(scope, { package: textureRemotePackage, descriptors: textureEndpoints }))
     ctx.inject(['remote.tripoTexture'], scope => registerWorkspace(scope, scope.remote.tripoTexture))
   } else {
     registerWorkspace(ctx)
   }
 
   const header = 'conversation.session.header.actions'
-  ctx.inject(['remote'], async scope => {
-    if (typeof scope.remote.$mount !== 'function') return
-    return await scope.remote.$mount({ package: '@vastai/tripo-dsh', descriptors: [taskRecoveryEndpoint] })
-  })
+  ctx.inject(['remote'], scope => mountRemote(scope, { package: '@vastai/tripo-dsh', descriptors: [taskRecoveryEndpoint] }))
   ctx.inject(['remote.tripoTasks'], scope => {
     const resume = (sessionId, signal) => scope.remote.tripoTasks.resume(sessionId, signal)
+    currentTaskResume = resume
+    scope.effect(() => () => {
+      if (currentTaskResume === resume) currentTaskResume = undefined
+    })
     scope.slots.inject(header, () => scope.slots.register({
       name: header,
       id: 'tripo-task-recovery',
@@ -743,8 +833,8 @@ export async function apply(ctx) {
     name: toolSlot, key: demoToolName, locale: namespace,
     inject: (sessionId) => ({ sessionId, openTask: (ids, id) => open(sessionId, ids, id) }),
   }, ResultCard))
-  for (const [key, Card] of [[taskToolName, TaskCard], [submitToolName, TaskCard],
-    [batchToolName, BatchTaskCard], [batchSubmitToolName, BatchSubmitCard]]) {
+  for (const [key, Card] of [[passthroughToolName, PassthroughCard], [taskToolName, TaskCard],
+    [submitToolName, TaskCard], [batchToolName, BatchTaskCard], [batchSubmitToolName, BatchSubmitCard]]) {
     ctx.slots.inject(toolSlot, () => ctx.slots.register({
       name: toolSlot, key, locale: namespace,
       inject: (sessionId) => ({

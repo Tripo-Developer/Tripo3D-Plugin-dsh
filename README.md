@@ -1,8 +1,10 @@
 # Tripo 3D for DeepSeek Harness
 
 Create and preview Tripo 3D assets inside DeepSeek Harness (dsh). Two bundled skills guide
-the agent through generation and processing. Native DSH tools use `tripo-cli` to estimate,
-submit, and retrieve tasks, and the Tripo workspace previews the resulting GLBs.
+the agent through generation and processing. Three default native DSH tools (`tripo`,
+`tripo_sign_in`, and `tripo_task`) drive the bundled `tripo-cli` runtime with native
+credit confirmation and `ctx.jobs` streaming, and the Tripo workspace previews the
+resulting `GLB`, `FBX`, `OBJ`, and `STL` meshes.
 
 npm [`@vastai/tripo-dsh`](https://www.npmjs.com/package/@vastai/tripo-dsh) · no install-time scripts ·
 both Tripo regions (China mainland and international)
@@ -40,7 +42,10 @@ Tripo3D-Plugin-dsh/
 ├── plugin/                          npm package @vastai/tripo-dsh, the only distributable
 │   ├── package.json                 dsh.bundle manifest, icon, engines.dsh and "files" allowlist
 │   ├── cordis.patch.yml             bundle layer for the plugin and the Tripo 3D Creator preset
-│   ├── index.js                     registers the skills and native tools
+│   ├── index.js                     registers skills, native tools, settings, and ctx.tripo service
+│   ├── cli-shim.js                  sandbox-safe TRIPO_HOME temporary directory wrapper
+│   ├── docs/                        bilingual Marketplace detail pages (detail.en.md, detail.zh.md)
+│   ├── dist/                        bundled zero-dependency tripo-cli, schemastery, and lazy 3D viewer
 │   ├── icon.svg                     plugin card icon
 │   ├── locale/                      plugin card title and description (en.json, zh.json)
 │   ├── README.md                    npm page for end users
@@ -72,17 +77,17 @@ P2 is the P-series default and costs more credits than H/P1, P1 is used only whe
 the user names it or picks it as the lower cost option, fees may be **not estimated**,
 and a plan is not a server-enforced authorization gate.
 
-In the desktop app, open **Plugins → Add plugin**, enter `@vastai/tripo-dsh@0.2.1`,
+In the desktop app, open **Plugins → Add plugin**, enter `@vastai/tripo-dsh@0.3.0`,
 choose **Install**, then **Enable now**. The equivalent Desktop profile command is:
 
 ```bash
-dsh plugin --profile desktop add @vastai/tripo-dsh@0.2.1
+dsh plugin --profile desktop add @vastai/tripo-dsh@0.3.0
 ```
 
 For the Web profile:
 
 ```bash
-dsh plugin --profile web add @vastai/tripo-dsh@0.2.1
+dsh plugin --profile web add @vastai/tripo-dsh@0.3.0
 
 # From GitHub for the bundled skills (the workspace client requires a built package)
 dsh plugin --profile web add "github:Tripo-Developer/Tripo3D-Plugin-dsh#path:/plugin"
@@ -125,11 +130,13 @@ dsh web                                  # type / in the input box: tripo-3d and
 
 ### Workspace smoke test
 
-On DSH Desktop `0.2.2-rc.5`, the Tripo 3D button in a conversation opens the right sidebar.
-For a real task, ask for a single text-to-GLB generation in the Tripo workspace. The native
-`tripo_estimate` tool returns the request and its list-price estimate. `tripo_submit` asks
-for explicit approval in DSH and uses the approved quote at most once. Once its result card
-shows a task ID, restart Desktop and return to that conversation. DSH resumes read-only status
+On DSH Desktop `0.2.2-rc.5` or later, the Tripo 3D button in a conversation opens the right sidebar.
+For a real task, connect your Tripo account in Plugin Settings (or via `tripo_sign_in`), then ask for
+a text-to-GLB generation. By default, the agent runs a zero-credit `--dry-run` preflight through the
+`tripo` tool, requests native DSH confirmation before spending credits, streams progress via `ctx.jobs`,
+and opens the finished mesh in the right sidebar (`legacyTools: true` additionally enables the older
+`tripo_estimate` / `tripo_submit` / `tripo_batch*` quote tools). Once a task ID is recorded, restart
+Desktop and return to that conversation. DSH resumes read-only status
 checks for recent pending tasks recorded by this version. The account and region must still
 match. Expand the tool results or open the Tripo workspace to see their status. To download the
 finished GLB, click **Check task** and send the draft. Open the matching result,
@@ -168,7 +175,7 @@ window, **Check task** uses the original ID. A model download is a separate acti
 **My Tripo assets** in the left sidebar reads downloaded GLB receipts from saved DSH
 conversations. Recent projects checks the six newest conversations. Pick a source
 conversation to browse its older results. Opening an asset switches to its source
-conversation and selects its exact task in the right workspace. Clicking a `.glb` in the
+conversation and selects its exact task in the right workspace. Clicking a `.glb`, `.fbx`, `.obj`, or `.stl` file in the
 native DSH file tree or an artifact opens the same viewer in the document tab. File
 preview uses DSH's session file permissions and supports up to 128 MiB.
 
@@ -248,11 +255,11 @@ publish within two days, so push the first tag right after binding.
 
 For scoped releases, commit the version in `plugin/package.json` and push a matching
 `tripo-dsh-v<version>` tag on the verified release commit. The older `v0.2.0` tag
-belongs to the unscoped `tripo-dsh` package. For `@vastai/tripo-dsh@0.2.1` use:
+belongs to the unscoped `tripo-dsh` package. For `@vastai/tripo-dsh@0.3.0` use:
 
 ```bash
-git tag tripo-dsh-v0.2.1
-git push origin tripo-dsh-v0.2.1
+git tag tripo-dsh-v0.3.0
+git push origin tripo-dsh-v0.3.0
 ```
 
 [`publish.yml`](.github/workflows/publish.yml) validates the plugin, checks that the tag matches
@@ -336,10 +343,11 @@ the skills.
 
 `scripts/validate.mjs` enforces these; run it after every change.
 
-- **The pinned DSH settings schema is the only runtime dependency.** The package
-  contains no `devDependencies`, `peerDependencies` or lifecycle scripts.
-  The root development dependencies build the workspace before packaging. The skill provider keeps
-  its ESM `main: index.js` entry and Git source installs require no lifecycle scripts.
+- **Zero runtime dependencies in `plugin/package.json`.** The published package
+  contains no `dependencies`, `devDependencies`, `peerDependencies` or lifecycle scripts.
+  Root development dependencies (`@deepseek-ai/schemastery`, `tripo-cli`, `three`, `esbuild`)
+  bundle all runtime artifacts into `plugin/dist/` before packaging. The skill provider keeps
+  its ESM `main: index.js` entry and local/tarball installs require zero sub-package fetches.
 - **`rank` is the literal 600**, not an import from `@deepseek-ai/dsh-skill`, to stay
   dependency-free. A change of `BUNDLED_SKILL_RANK` would be a dsh breaking change; sync it by hand.
 - **Skill names are kebab-case and equal their directory names**; the dsh registry fails fast on
@@ -357,7 +365,7 @@ the skills.
 - **Skill files contain no local paths and no leftover names of other agent products**; the text
   is ported from sister projects.
 - **No Chinese characters or full-width punctuation anywhere in the repository except
-  `plugin/locale/zh.json`**, the Chinese plugin card text.
+  `plugin/locale/zh.json` and `plugin/docs/detail.zh.md`**, the Chinese plugin card and Marketplace detail page.
 - **The distributed patch row has only `id` and `name`.** The smoke-test copy can opt into simulated tasks.
 - **The icon and both locale files ship in the package.** The icon is an SVG, PNG, JPEG
   or WebP file inside the package of at most 256 KiB, and each locale file has a

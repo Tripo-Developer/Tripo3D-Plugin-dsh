@@ -97,8 +97,9 @@ export const inject = ['skills']
 
 /** Register the bundled Tripo skill provider on `ctx.skills`. */
 export function apply(ctx, config) {
-  ctx.skills.registerProvider(() => provider)
+  const disposeSkills = ctx.skills.registerProvider(() => provider)
   ctx.effect?.(() => () => {
+    if (typeof disposeSkills === 'function') disposeSkills()
     disposeAllTripoJobs()
     disposeHostSignIns()
   })

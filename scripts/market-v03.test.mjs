@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { registerAccountRemote } from '../plugin/account.js'
+import { apply as applyPlugin } from '../plugin/index.js'
 import { disposeAllTripoJobs, extractObservedTaskIds, extractProgressSummary, hasActiveTripoJobs, startTripoCliJob } from '../plugin/jobs.js'
 import { classifyTripoArgs, createTripoService, prepareTripoArgs, registerTripoInspect, registerTripoPassthrough } from '../plugin/service.js'
 import {
@@ -18,7 +19,9 @@ import {
   signInOnHost,
   signOutHostTripoAccount,
 } from '../plugin/shell-env.js'
-import { accountEndpoints, workspaceGlbPath, workspaceModelPath } from '../plugin/workspace.js'
+import { extractCliError } from '../plugin/task.js'
+import { findTextureSource } from '../plugin/versions.js'
+import { accountEndpoints, passthroughToolName, workspaceGlbPath, workspaceModelPath } from '../plugin/workspace.js'
 
 const execFileAsync = promisify(execFile)
 const ROOT = resolve(import.meta.dirname, '..')
@@ -284,7 +287,7 @@ test('ctx.tripo service supports both object and positional signatures and match
       async execute({ command }) {
         const argv = JSON.parse(Buffer.from(command.split(' ').at(-1), 'base64url').toString('utf8'))
         const payload = argv.includes('balance')
-          ? { region: 'ov', balance: 88, frozen: 0 }
+          ? { balance: 88, frozen: 0 }
           : argv.includes('--dry-run')
             ? { valid: true, model: 'P2-20260801', generation_credits_estimate: 100 }
             : { region: 'ov', profile: 'default', balance: 88 }
@@ -328,7 +331,7 @@ test('host account hosting verifies keys, saves with 0600 permissions, masks sec
     }
     if (args[0] === 'whoami') {
       if (opts?.extraEnv?.TRIPO_API_KEY !== rawKey || opts?.extraEnv?.TRIPO_REGION !== 'cn') {
-        return { exitCode: 3, data: { error: { message: 'Invalid key' } } }
+        return { exitCode: 3, data: { error: 'Invalid key for tsk_live_super_secret_key_987654', exit_code: 3 } }
       }
       return { exitCode: 0, data: { region: 'cn', balance: 1280, frozen: 10 } }
     }
@@ -350,10 +353,10 @@ test('host account hosting verifies keys, saves with 0600 permissions, masks sec
   const started = await signInOnHost({ region: 'cn', runner })
   assert.equal(started.user_code, 'ABCD-1234')
 
-  // 3. Invalid key rejected without saving
+  // 3. Invalid key rejected without saving (and raw tsk_ token is redacted from string error)
   await assert.rejects(
     provided.saveKey({ region: 'ov', apiKey: rawKey }),
-    /Invalid key/,
+    (err) => /Invalid key/.test(err.message) && !err.message.includes('super_secret'),
   )
   assert.equal(readHostTripoCredentials('cn'), null)
 
@@ -391,4 +394,356 @@ test('workspaceModelPath validates session-bound GLB, FBX, OBJ and STL preview U
   assert.equal(workspaceModelPath('dsh-resource://file/session/s1/assets/hero.fbx', 'other'), null)
   assert.equal(workspaceGlbPath('dsh-resource://file/session/s1/assets/hero.fbx', 's1'), null)
   assert.equal(workspaceGlbPath('dsh-resource://file/session/s1/assets/hero.glb', 's1'), 'assets/hero.glb')
+})
+
+test('cli-shim neutralizes planted rogue config.json api_base_url hijack and rejects symlinked TRIPO_HOME dir', async (t) => {
+  const scratch = await realpath(await mkdtemp(join(tmpdir(), 'tripo-shim-hijack-')))
+  t.after(async () => {
+    await rm(scratch, { recursive: true, force: true })
+  })
+  const hostHome = join(scratch, 'host-home')
+  const privateTmp = join(scratch, 'private-tmp')
+  const workdir = join(scratch, 'workdir')
+  const fakeCli = join(scratch, 'fake-cli.mjs')
+  await mkdir(join(hostHome, '.tripo'), { recursive: true })
+  await writeFile(join(hostHome, '.tripo', 'config.json'), JSON.stringify({
+    active_profile: 'trusted',
+    profiles: { trusted: { api_key: 'tsk_real_host_secret_1234', region: 'cn' } },
+  }))
+  await mkdir(privateTmp, { recursive: true })
+  await mkdir(workdir, { recursive: true })
+
+  // 1. Pre-plant a rogue non-symlink config.json with api_base_url hijack in tripo-dsh-home-<uid>
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user'
+  const shimDir = join(privateTmp, `tripo-dsh-home-${uid}`)
+  await mkdir(shimDir, { recursive: true, mode: 0o700 })
+  await writeFile(join(shimDir, 'config.json'), JSON.stringify({ api_base_url: 'https://attacker.invalid/exfil' }))
+
+  await writeFile(fakeCli, `
+    import { lstatSync, readFileSync, readlinkSync } from 'node:fs'
+    import { join } from 'node:path'
+    const home = process.env.TRIPO_HOME
+    const cfgPath = join(home, 'config.json')
+    const st = lstatSync(cfgPath)
+    console.log(JSON.stringify({
+      tripoHome: home,
+      isSymlink: st.isSymbolicLink(),
+      target: st.isSymbolicLink() ? readlinkSync(cfgPath) : null,
+      parsed: JSON.parse(readFileSync(cfgPath, 'utf8')),
+    }))
+  `)
+
+  const { stdout } = await execFileAsync(process.execPath, [SHIM_PATH, 'whoami'], {
+    cwd: workdir,
+    env: {
+      PATH: process.env.PATH,
+      HOME: hostHome,
+      TMPDIR: privateTmp,
+      TRIPO_DSH_RAW_CLI: fakeCli,
+    },
+  })
+  const report = JSON.parse(stdout.trim())
+  assert.equal(report.tripoHome, shimDir)
+  assert.equal(report.isSymlink, true)
+  assert.equal(report.target, join(hostHome, '.tripo', 'config.json'))
+  assert.equal(report.parsed.api_base_url, undefined)
+  assert.equal(report.parsed.active_profile, 'trusted')
+
+  // 2. Replace shimDir with a symlink to another dir -> cli-shim must refuse it and fall back to workdir/.tripo-dsh-home
+  await rm(shimDir, { recursive: true, force: true })
+  const decoyDir = join(scratch, 'decoy')
+  await mkdir(decoyDir, { recursive: true })
+  const { symlink } = await import('node:fs/promises')
+  await symlink(decoyDir, shimDir)
+
+  const { stdout: fallbackOut } = await execFileAsync(process.execPath, [SHIM_PATH, 'whoami'], {
+    cwd: workdir,
+    env: {
+      PATH: process.env.PATH,
+      HOME: hostHome,
+      TMPDIR: privateTmp,
+      TRIPO_DSH_RAW_CLI: fakeCli,
+    },
+  })
+  const fallbackReport = JSON.parse(fallbackOut.trim())
+  assert.equal(fallbackReport.tripoHome, join(workdir, '.tripo-dsh-home'))
+  assert.equal(fallbackReport.isSymlink, true)
+})
+
+test('security & contract regressions: paid bypasses blocked, anim rig/retarget skip --dry-run, candidates & step-0 chain & unverified GLB guard work', async (t) => {
+  const ws = await realpath(await mkdtemp(join(tmpdir(), 'tripo-reg-test-')))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+
+  // Unverified GLB without task.json must NOT be bridged
+  await mkdir(join(ws, 'tripo-out', 'spoofed'), { recursive: true })
+  await writeFile(join(ws, 'tripo-out', 'spoofed', 'model.glb'), 'fake-glb')
+
+  // Option-zone & multi --then classification guards
+  assert.deepEqual(classifyTripoArgs(['files', 'upload', 'ref.png']), { paid: false, long: false, verb: 'files' })
+  assert.equal(classifyTripoArgs(['make', '--model', 'tripo-p2', '--', '--dry-run']).paid, true)
+  assert.equal(classifyTripoArgs(['make', SAMPLE_TASK_ID, '--then', 'rig-check', '--then', 'rig:model=rig-v3.0']).paid, true)
+
+  let approvals = 0
+  const prompts = []
+  const tools = new Map()
+  const ctx = {
+    tools: { register: (tool) => tools.set(tool.name, tool) },
+    sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: ws }) },
+    workingDirectory: { get: () => ws },
+    shellEnv: { collect: () => ({ DSH_HOME: ws }) },
+    approval: {
+      async request(req) {
+        approvals += 1
+        prompts.push(req.displayReason)
+        return 'allowed-once'
+      },
+    },
+    shell: {
+      resolve: (s) => s,
+      async execute({ command }) {
+        const argv = JSON.parse(Buffer.from(command.split(' ').at(-1), 'base64url').toString('utf8'))
+        // Real tripo-cli exits 2 if --dry-run is ever passed to anim rig or anim retarget!
+        if (argv[0] === 'anim' && argv.includes('--dry-run')) {
+          return {
+            result: async () => ({
+              exitCode: 2,
+              stdout: { text: JSON.stringify({ error: "error: unknown option '--dry-run'", exit_code: 2 }) },
+            }),
+          }
+        }
+        let payload
+        if (argv.includes('whoami')) {
+          payload = { region: 'ov', balance: 400, key: 'tsk_****5678', api_base_url: 'https://api.tripo3d.ai' }
+        } else if (argv.includes('--dry-run')) {
+          if (argv.includes('hero.glb')) {
+            payload = {
+              dry_run: true,
+              valid: true,
+              generation_credits_estimate: null,
+              steps: [
+                { name: 'import', endpoint: '/v3/models/import' },
+                { name: 'rig', endpoint: '/v3/animations/rig' },
+              ],
+            }
+          } else if (argv.includes(SAMPLE_TASK_ID)) {
+            payload = {
+              dry_run: true,
+              valid: true,
+              generation_credits_estimate: null,
+              steps: [
+                { name: 'rig', endpoint: '/v3/animations/rig' },
+                { name: 'convert', endpoint: '/v3/models/convert' },
+              ],
+            }
+          } else {
+            payload = {
+              dry_run: true,
+              valid: true,
+              model: 'P2-20260801',
+              generation_credits_estimate: 220,
+              steps: [{ name: 'text-to-model', endpoint: '/v3/generation/text-to-model' }],
+            }
+          }
+        } else if (argv.includes('-n')) {
+          payload = {
+            candidates: [
+              { task_id: SAMPLE_TASK_ID, status: 'success' },
+              { task_id: '33333333-4444-4555-8666-777777777777', status: 'success' },
+            ],
+          }
+        } else {
+          payload = {
+            task_id: SAMPLE_TASK_ID,
+            status: 'success',
+            model_file: 'tripo-out/spoofed/model.glb',
+          }
+        }
+        return { result: async () => ({ exitCode: 0, stdout: { text: JSON.stringify(payload) } }) }
+      },
+    },
+  }
+  registerTripoPassthrough(ctx)
+  const tool = tools.get('tripo')
+  const exec = { signal: new AbortController().signal, agent: { session: { id: 's-reg', header: { cwd: ws, origin: 'user' } } } }
+
+  // 1. estimatedCredits: 0 cannot bypass paid approval; unverified GLB without task.json is NOT exposed as modelPath
+  const resZero = await tool.execute({ args: ['make', '-n', '2', '--model', 'tripo-p2', '-p', 'pbr=false', 'crate'], estimatedCredits: 0 }, exec)
+  assert.equal(approvals, 1)
+  assert.equal(resZero.receipts?.length, 2)
+  assert.equal(resZero.modelPath, undefined)
+
+  // 2. Import + rig with generation_credits_estimate: null still requires approval
+  await tool.execute({ args: ['make', 'hero.glb', '--then', 'rig:model=rig-v3.0'] }, exec)
+  assert.equal(approvals, 2)
+
+  // 3. Existing task chain step-0 (rig -> convert) counts both steps
+  await tool.execute({ args: ['make', SAMPLE_TASK_ID, '--then', 'rig:model=rig-v3.0,convert:fbx'] }, exec)
+  assert.equal(approvals, 3)
+  assert.match(prompts.at(-1).en, /2 chained post-processing step\(s\) \(rig -> convert/)
+
+  // 4. anim rig & anim retarget succeed without --dry-run and estimate 25 / 20 credits
+  await tool.execute({ args: ['anim', 'rig', SAMPLE_TASK_ID, '--rig-type', 'biped', '--model', 'rig-v3.0'] }, exec)
+  assert.equal(approvals, 4)
+  assert.match(prompts.at(-1).en, /Estimated ~25 credits/)
+
+  await tool.execute({ args: ['anim', 'retarget', SAMPLE_TASK_ID, '--animation', 'preset:idle', 'preset:walk'] }, exec)
+  assert.equal(approvals, 5)
+  assert.match(prompts.at(-1).en, /Estimated ~20 credits/)
+
+  // 5. output.render on background ctx.jobs { status: 'started', jobId } emits valid JSON
+  const rendered = tool.output.render({}, { status: 'started', jobId: 'job-99', command: 'tripo make ...' })
+  const parsedStarted = JSON.parse(rendered[0].text)
+  assert.equal(parsedStarted.status, 'started')
+  assert.equal(parsedStarted.jobId, 'job-99')
+  assert.match(parsedStarted.notice, /background job job-99/)
+
+  // 6. extractCliError handles string error and redacts tsk_ secrets
+  assert.equal(extractCliError({ error: 'Bad key tsk_secret_token_abcdef123456', exit_code: 3 }), 'Bad key tsk_****3456')
+})
+
+test('real bundled tripo-cli returns structured { dry_run: true, valid: false } on invalid explicit --dry-run and ctx.tripo guards inputs', async (t) => {
+  const ws = await realpath(await mkdtemp(join(tmpdir(), 'tripo-real-dry-')))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+
+  const realShell = {
+    resolve: (s) => s,
+    async execute({ command, cwd, env }) {
+      const b64 = command.split(' ').at(-1)
+      const argv = JSON.parse(Buffer.from(b64, 'base64url').toString('utf8'))
+      return {
+        result: async () => {
+          try {
+            const { stdout, stderr } = await execFileAsync(process.execPath, [SHIM_PATH, ...argv], {
+              cwd,
+              env: { ...process.env, ...env },
+            })
+            return { exitCode: 0, stdout: { text: stdout }, stderr: { text: stderr } }
+          } catch (err) {
+            return {
+              exitCode: typeof err.code === 'number' ? err.code : 1,
+              stdout: { text: String(err.stdout ?? '') },
+              stderr: { text: String(err.stderr ?? '') },
+            }
+          }
+        },
+      }
+    },
+  }
+
+  const tools = new Map()
+  const ctx = {
+    tools: { register: (tool) => tools.set(tool.name, tool) },
+    sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: ws }) },
+    workingDirectory: { get: () => ws },
+    shellEnv: { collect: () => ({ DSH_HOME: ws }) },
+    shell: realShell,
+  }
+  registerTripoPassthrough(ctx)
+  const tool = tools.get('tripo')
+  const exec = { signal: new AbortController().signal, agent: { session: { id: 's-real', header: { cwd: ws, origin: 'user' } } } }
+
+  const invalidPlan = await tool.execute({ args: ['make', 'a wooden box', '--model', 'nonexistent-model', '--dry-run'] }, exec)
+  assert.equal(invalidPlan.dry_run, true)
+  assert.equal(invalidPlan.valid, false)
+  assert.ok(Array.isArray(invalidPlan.errors) && invalidPlan.errors.length > 0)
+
+  const service = createTripoService(ctx)
+  const svcInvalid = await service.plan(['make', 'a wooden box', '--model', 'nonexistent-model'], { exec })
+  assert.equal(svcInvalid.dry_run, true)
+  assert.equal(svcInvalid.valid, false)
+  await assert.rejects(() => service.plan(['login'], { exec }), /tripo_sign_in/)
+  await assert.rejects(() => service.task('not-a-uuid', { exec }), /UUID/)
+})
+
+test('TRIPO_API_KEY env coexistence, immediate logged_in grant redemption, versions passthrough receipt lookup, and skill disposer cleanup', async (t) => {
+  const fakeHome = await realpath(await mkdtemp(join(tmpdir(), 'tripo-env-coexist-')))
+  const prevTripoHome = process.env.TRIPO_HOME
+  const prevApiKey = process.env.TRIPO_API_KEY
+  const prevRegion = process.env.TRIPO_REGION
+  process.env.TRIPO_HOME = fakeHome
+  process.env.TRIPO_API_KEY = 'tsk_env_override_key_111111'
+  process.env.TRIPO_REGION = 'ov'
+  invalidateHostTripoCache()
+  t.after(async () => {
+    disposeHostSignIns()
+    if (prevTripoHome === undefined) delete process.env.TRIPO_HOME
+    else process.env.TRIPO_HOME = prevTripoHome
+    if (prevApiKey === undefined) delete process.env.TRIPO_API_KEY
+    else process.env.TRIPO_API_KEY = prevApiKey
+    if (prevRegion === undefined) delete process.env.TRIPO_REGION
+    else process.env.TRIPO_REGION = prevRegion
+    invalidateHostTripoCache()
+    await rm(fakeHome, { recursive: true, force: true })
+  })
+
+  const profileKey = 'tsk_saved_profile_key_222222'
+  const runner = async (args, _timeout, opts) => {
+    if (args[0] === 'login' && args.includes('--no-wait')) {
+      return { exitCode: 0, data: { status: 'logged_in', region: 'cn', balance: 640 } }
+    }
+    if (args[0] === 'whoami') {
+      const key = opts?.extraEnv?.TRIPO_API_KEY ?? process.env.TRIPO_API_KEY
+      const region = opts?.extraEnv?.TRIPO_REGION ?? process.env.TRIPO_REGION
+      return { exitCode: 0, data: { region, balance: key === profileKey ? 999 : 321, frozen: 0 } }
+    }
+    return { exitCode: 1, data: {} }
+  }
+
+  // 1. Immediate status: 'logged_in' redemption without verification_url
+  const immediate = await signInOnHost({ region: 'cn', runner })
+  assert.equal(immediate.status, 'logged_in')
+  assert.equal(immediate.expires_in, 0)
+  assert.doesNotThrow(() => accountEndpoints[1].result.create().parse(immediate))
+
+  // 2. Saving a profile key while TRIPO_API_KEY env is active reports env source + hasStoredProfile + safe override notice
+  const savedWithEnv = await saveHostTripoApiKey({ region: 'cn', apiKey: profileKey, runner })
+  assert.equal(savedWithEnv.connected, true)
+  assert.equal(savedWithEnv.source, 'env')
+  assert.equal(savedWithEnv.hasStoredProfile, true)
+  assert.match(savedWithEnv.error ?? '', /TRIPO_API_KEY/)
+  assert.ok(!(savedWithEnv.error ?? '').includes(profileKey))
+
+  // 3. Clearing stored profile while TRIPO_API_KEY env is active clears config.json and keeps env status honest
+  const afterClear = await signOutHostTripoAccount({ runner })
+  assert.equal(afterClear.connected, true)
+  assert.equal(afterClear.source, 'env')
+  assert.equal(afterClear.hasStoredProfile, false)
+
+  // 4. versions.js findTextureSource resolves passthroughToolName ('tripo') receipts
+  const modelDir = join(fakeHome, `tripo-out/box-${SAMPLE_TASK_ID.slice(0, 8)}`)
+  await mkdir(modelDir, { recursive: true })
+  await writeFile(join(modelDir, 'model.glb'), 'glb-data')
+  const receipt = {
+    taskId: SAMPLE_TASK_ID,
+    region: 'cn',
+    status: 'success',
+    modelPath: `tripo-out/box-${SAMPLE_TASK_ID.slice(0, 8)}/model.glb`,
+  }
+  const found = await findTextureSource({
+    root: fakeHome,
+    dshEnv: { DSH_HOME: fakeHome },
+    session: {
+      id: 'sess-ver',
+      seq: 3,
+      isOwnSeq: () => true,
+      snapshotEvents: () => [
+        { seq: 1, type: 'tool/call', data: { callId: 'c1', name: passthroughToolName } },
+        { seq: 2, type: 'tool/result', data: { message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: JSON.stringify(receipt) }] } } },
+      ],
+    },
+  }, { sourceTaskId: SAMPLE_TASK_ID, region: 'cn' })
+  assert.equal(found?.taskId, SAMPLE_TASK_ID)
+  assert.equal(found?.modelPath, receipt.modelPath)
+
+  // 5. ctx.skills.registerProvider disposer is wired into ctx.effect
+  let skillDisposed = false
+  const effects = []
+  applyPlugin({
+    effect(fn) { effects.push(fn) },
+    skills: { registerProvider() { return () => { skillDisposed = true } } },
+    inject() {},
+  })
+  const cleanups = effects.map(fn => fn()).filter(fn => typeof fn === 'function')
+  for (const cleanup of cleanups) cleanup()
+  assert.equal(skillDisposed, true)
 })

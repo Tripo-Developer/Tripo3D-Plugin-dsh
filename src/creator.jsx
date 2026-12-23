@@ -7,10 +7,21 @@ const templates = { character: 'creatorCharacterDraft', prop: 'creatorPropDraft'
 
 const accountWatchers = new Set()
 let accountEpoch = 0
+let sharedAccountApi
 
 export function notifyTripoAccountChanged() {
   accountEpoch += 1
   for (const listener of accountWatchers) listener()
+}
+
+export function setTripoAccountApi(api) {
+  if (sharedAccountApi === api) return
+  sharedAccountApi = api
+  notifyTripoAccountChanged()
+}
+
+export function getTripoAccountApi() {
+  return sharedAccountApi
 }
 
 function subscribeAccountEpoch(listener) {
@@ -27,8 +38,9 @@ function unwrapRemoteReply(reply) {
   return reply
 }
 
-export function useTripoAccount(accountApi, preferredRegion) {
+export function useTripoAccount(explicitAccountApi, preferredRegion, enabled = true) {
   const epoch = useSyncExternalStore(subscribeAccountEpoch, () => accountEpoch)
+  const accountApi = enabled ? (explicitAccountApi ?? sharedAccountApi) : null
   const [state, setState] = useState({ loading: Boolean(accountApi), status: null })
   const [manualTick, setManualTick] = useState(0)
 
@@ -67,7 +79,7 @@ export function useTripoAccount(accountApi, preferredRegion) {
     return () => clearInterval(timer)
   }, [pendingKey, accountApi, state.status?.connected])
 
-  return { ...state, refresh }
+  return { ...state, accountApi, refresh }
 }
 
 export function startCreatorSession(uiWorkspace, t, template, workspaceId) {
@@ -82,8 +94,8 @@ function formatNumber(n) {
   return typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString() : '0'
 }
 
-function CreatorAccountSection({ accountApi, preferredRegion, t }) {
-  const { loading, status, refresh } = useTripoAccount(accountApi, preferredRegion)
+function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion, t }) {
+  const { loading, status, accountApi, refresh } = useTripoAccount(explicitAccountApi, preferredRegion)
   const [siteRegion, setSiteRegion] = useState(preferredRegion === 'cn' || preferredRegion === 'ov' ? preferredRegion : 'cn')
   const [showKeyForm, setShowKeyForm] = useState(false)
   const [apiKey, setApiKey] = useState('')
@@ -109,7 +121,8 @@ function CreatorAccountSection({ accountApi, preferredRegion, t }) {
     setBusy('signin')
     setFeedback(null)
     try {
-      await unwrapRemoteReply(await accountApi.signIn({ region: siteRegion }))
+      const loginResult = unwrapRemoteReply(await accountApi.signIn({ region: siteRegion }))
+      if (loginResult?.status === 'logged_in') setFeedback('accountSignedIn')
       notifyTripoAccountChanged()
     } catch {
       setFeedback('accountAuthFailed')
@@ -193,12 +206,12 @@ function CreatorAccountSection({ accountApi, preferredRegion, t }) {
       <a className="tripo-dsh-link-btn" href={topUpUrl} target="_blank" rel="noopener noreferrer">
         {t('accountTopUp')}
       </a>
-      {status?.connected && status.source === 'profile' && <button type="button" disabled={Boolean(busy)} onClick={handleSignOut}>
-        {t('accountSignOut')}
+      {((status?.connected && status.source === 'profile') || status?.hasStoredProfile) && <button type="button" disabled={Boolean(busy)} onClick={handleSignOut}>
+        {t(status?.source === 'env' ? 'accountClearStoredProfile' : 'accountSignOut')}
       </button>}
     </div>
 
-    {pending && !status?.connected && <div className="tripo-dsh-device-box" role="status">
+    {pending && pending.status === 'waiting_for_approval' && !status?.connected && <div className="tripo-dsh-device-box" role="status">
       <p>{t('accountDeviceWaiting', { minutes: Math.max(1, Math.round((pending.expires_in ?? 600) / 60)) })}</p>
       <div className="tripo-dsh-controls">
         <a className="tripo-dsh-link-btn" href={pending.verification_url} target="_blank" rel="noopener noreferrer">
@@ -228,6 +241,7 @@ function CreatorAccountSection({ accountApi, preferredRegion, t }) {
     </form>}
 
     {feedback && <p role="status">{t(feedback)}</p>}
+    {status?.error && <p role="status">{status.error}</p>}
     <small className="tripo-dsh-muted">{t('accountBillingNotice')}</small>
   </section>
 }
@@ -241,7 +255,7 @@ function CreatorSettings({ view, useSettings, saveSettings, startSession, accoun
   const writable = ready && settings.writable
   const configuredRegion = ready ? (draft?.values.defaultRegion ?? settings.value.defaultRegion) : 'auto'
   const configuredFormat = ready ? (draft?.values.exportFormat ?? settings.value.exportFormat) : 'GLB'
-  const { status: accountStatus } = useTripoAccount(view === 'summary' ? accountApi : null, configuredRegion)
+  const { status: accountStatus } = useTripoAccount(accountApi, configuredRegion, view === 'summary')
 
   if (view === 'summary') {
     const regionLabel = configuredRegion === 'cn' ? t('creatorRegionCn')

@@ -16,12 +16,31 @@ export const longCommandTimeoutMs = 30 * 60_000
 const downloadTimeoutMs = 10 * 60_000
 
 function parseCommandOutput(output) {
-  if (output.truncated) return undefined
+  if (output?.truncated) return undefined
   try {
     return JSON.parse(output.text)
   } catch {
     return undefined
   }
+}
+
+function redactInlineKeys(text) {
+  return String(text ?? '').replace(/tsk_[A-Za-z0-9_-]+/g, (token) => (
+    token.length <= 8 ? 'tsk_****' : `tsk_****${token.slice(-4)}`
+  ))
+}
+
+/** Extract a clean, secret-redacted diagnostic from tripo-cli `--json` outputs. */
+export function extractCliError(data, fallback = '') {
+  const direct = typeof data?.error === 'string'
+    ? data.error
+    : typeof data?.error?.message === 'string'
+      ? data.error.message
+      : Array.isArray(data?.errors) && data.errors.length > 0
+        ? data.errors.filter(Boolean).join('; ')
+        : ''
+  const chosen = direct.trim() || String(fallback ?? '').trim()
+  return chosen ? redactInlineKeys(chosen) : ''
 }
 
 // The CLI ships as a plugin dependency, so DSH never has to install anything globally:

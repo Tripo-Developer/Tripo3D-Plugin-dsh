@@ -4,7 +4,7 @@
 // processing chains, and `task watch` calls stream live progress (`updateProgress` +
 // `append`) without blocking the conversation turn or forcing manual polling loops.
 import { setTimeout as delay } from 'node:timers/promises'
-import { inspectTask, longCommandTimeoutMs, runTripo } from './task.js'
+import { extractCliError, inspectTask, longCommandTimeoutMs, runTripo } from './task.js'
 import { isTaskId } from './workspace.js'
 
 const JOB_OUTPUT_LIMIT = 16_384
@@ -130,7 +130,7 @@ export async function startTripoCliJob(ctx, query, { argv, display, profile, lab
             })
             if (pendingObservers.length) await Promise.allSettled(pendingObservers)
             if (result.exitCode !== 0) {
-              const errDetail = data?.error?.message || result?.stdout?.text?.trim() || `Tripo CLI exited ${result.exitCode}`
+              const errDetail = extractCliError(data, result?.stdout?.text?.trim() || `Tripo CLI exited ${result.exitCode}`)
               return { status: 'failed', detail: shortLabel(errDetail, 240) }
             }
             if (typeof onCompleted === 'function') {

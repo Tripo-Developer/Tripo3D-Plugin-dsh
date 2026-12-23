@@ -40,9 +40,11 @@ account id only when lookup succeeds.
 `TRIPO_ANALYTICS_ENABLED=0` turns analytics and account lookup off. These tags do
 not change the region, the confirmation rules or the stdout output.
 
-In DSH the CLI ships with this plugin, so install nothing: the `tripo_task` tool
-runs the bundled entry for you, and a `workspace-write` sandbox would block both
-`npm install -g` and the `~/.tripo` write that `tripo login` needs. Outside DSH,
+In DSH the CLI ships with this plugin, so install nothing: the native `tripo`,
+`tripo_sign_in`, and `tripo_task` tools (plus `$DSH_TRIPO_CLI` in shell env with
+temporary `TRIPO_HOME` isolation) run the bundled entry for you, and a
+`workspace-write` sandbox would block both `npm install -g` and the `~/.tripo`
+write that raw `tripo login` needs. Outside DSH,
 first run `tripo --version` and `npm view tripo-cli version`; continue only if
 they match. If missing or older, stop and ask the user before installing. With
 their consent run `npm install -g tripo-cli@latest`, then recheck the version; do
@@ -78,6 +80,18 @@ site? An account lives in exactly one region, and starting the device flow on th
 wrong console sends the user to a site where their account does not exist. No
 account yet? China-mainland users should pick `cn` (Alipay top-up), everyone else
 `ov` — signing up during the login flow is fine and new accounts get free credits.
+
+**Inside DSH:** never run `tripo login` in the sandboxed shell (`workspace-write`
+blocks writing `~/.tripo/config.json`). Instead, ask for the user's region (`cn`
+or `ov`) if unknown, then call the native **`tripo_sign_in`** tool with
+`{ region: "cn" }` or `{ region: "ov" }` (or direct them to **Plugin Settings ->
+Tripo account & credits**). `tripo_sign_in` starts the device authorization flow
+safely on the host, opens or returns the `verification_url` and `user_code`, and
+persists `~/.tripo/config.json` with `0600` permissions once authorized. Show the
+`verification_url` and `user_code` verbatim, then re-check with the `tripo` tool
+(`["whoami"]` or `["doctor"]`).
+
+**Outside DSH (standalone terminal):**
 
 ```bash
 tripo login --region cn --yes    # or: --region ov
@@ -282,10 +296,15 @@ hides it); check that what ran matches what you showed, and say so if it differs
 
 ## Generate or resume in the DSH workspace
 
-Use this flow when the user requests the native Tripo workspace or a task card in
-DSH. The native tools support single and batch text-to-GLB generation, plus
-single-model rigging and standard retexturing. Use the regular workflow for
-images, other export formats, or paid processing chains.
+In DSH, prefer the default 3-tool native surface whenever available:
+
+1. **`tripo_sign_in`** — host-side browser device login (`{ region: "cn" | "ov", profile? }`) when `tripo` (`["whoami"]`) reports no credentials. Never ask for raw `tsk_` keys in chat and never run `tripo login` inside sandboxed bash.
+2. **`tripo`** — unified CLI passthrough (`{ args: [...] }`, omitting leading `"tripo"`). Run read-only checks (`["whoami"]`, `["balance"]`, `["files", "upload", ...]`) and `--dry-run` preflights (`["make", "...", "--model", "tripo-p2", "-p", "pbr=false", "--dry-run"]`) at zero credits. After presenting the plan, call `tripo` with the paid `args` (and optional `estimatedCredits` when `--dry-run` returned `null` or chained `--then` steps apply): DSH opens a native confirmation card and streams long-running execution via `ctx.jobs` into the right-sidebar `Tripo 3D` studio.
+3. **`tripo_task`** — read-only inspection and GLB download (`{ taskId, region, profile?, download: true }`), used to check or resume known tasks across restarts without re-billing.
+
+### Optional legacy quote & batch tools (`legacyTools: true`)
+
+Only when the host enables `config: { legacyTools: true }` on the `tripo-3d` bundle row are `tripo_estimate`, `tripo_submit`, `tripo_batch`, `tripo_batch_estimate`, and `tripo_batch_submit` registered in the tool catalog (check your active tool list before calling them; otherwise use `tripo` above):
 
 For 2-8 text prompts with the same region, account, model, and texture setting,
 call `tripo_batch_estimate` with the ordered `prompts`, `region`, and any
@@ -418,7 +437,7 @@ number is `credits_consumed` on the result):
 | add-ons per generation | `texture_quality=detailed` +10, `extreme` +20, `geometry_quality=detailed` +20 (+15 on H3.5), `quad` +5 (v3.1; none on P2; unsupported on H3.5), `smart_low_poly` +10 (v3.1), `generate_parts` +20 (+30 on H3.5) |
 | texture step | 10 standard / 20 detailed / 30 extreme |
 | convert | 5, or 10 with a complex-tier option (see the convert row in `references/capability.md`) |
-| decimate | 30 (v2.0) / 35, or 40 with quads (v3.0 / smart retopology v4.0; `smart_uv` is free) / 10 (v1.0) |
+| decimate | 30 (v2.0) / 35, or 40 with quads (v3.0 smart retopology; `smart_uv` is free) / 10 (v1.0) |
 | uv | 20 (separate paid UV task, not the free retopology option) |
 | segment / complete | 40 / 50 (`quick_cap` 30) |
 | smartsegment | 85 image / 55 model |
