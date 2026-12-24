@@ -11,6 +11,7 @@ import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { resolveSystemProxyEnv } from './system-proxy.js'
 
 const BUNDLED_CLI_PATH = fileURLToPath(new URL('./dist/tripo-cli.js', import.meta.url))
 
@@ -118,6 +119,31 @@ function ensureSandboxedTripoHome() {
 }
 
 const argv = process.argv.slice(2)
+
+function detectSubcommandVerb(tokens) {
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]
+    if (tok === '--') return tokens[i + 1] ?? ''
+    if (tok === '--profile') {
+      i += 1
+      continue
+    }
+    if (tok.startsWith('-')) continue
+    return tok
+  }
+  return ''
+}
+
+const subcommandVerb = detectSubcommandVerb(argv)
+if (process.env.DSH_SHELL === '1' && (subcommandVerb === 'login' || subcommandVerb === 'logout' || subcommandVerb === 'use')) {
+  const msg = `Cannot run "tripo ${subcommandVerb}" inside the sandboxed DSH shell because credentials saved in sandbox temp storage do not persist to the host or Plugin Settings UI. Call the native tripo_sign_in tool (or open Plugin Settings -> Tripo account & credits) instead.`
+  if (argv.includes('--json') || !process.stdout.isTTY) {
+    process.stdout.write(`${JSON.stringify({ error: msg, exit_code: 2 })}\n`)
+  }
+  process.stderr.write(`${msg}\n`)
+  process.exit(2)
+}
+
 const explicitProfile = Boolean(process.env.TRIPO_PROFILE)
   || argv.some((arg) => arg === '--profile' || arg.startsWith('--profile='))
 
@@ -140,6 +166,9 @@ if (!process.env.TRIPO_DISTRIBUTION_CHANNEL) process.env.TRIPO_DISTRIBUTION_CHAN
 
 delete process.env.DSH_TRIPO_API_KEY
 delete process.env.DSH_TRIPO_KEY_SOURCE
+
+const detectedProxyEnv = await resolveSystemProxyEnv(process.env)
+Object.assign(process.env, detectedProxyEnv)
 
 function resolveRawCli() {
   if (process.env.TRIPO_DSH_RAW_CLI) return process.env.TRIPO_DSH_RAW_CLI

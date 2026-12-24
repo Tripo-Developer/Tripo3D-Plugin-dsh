@@ -27,9 +27,11 @@ function parseCommandOutput(output) {
 }
 
 function redactInlineKeys(text) {
-  return String(text ?? '').replace(/tsk_[A-Za-z0-9_-]+/g, (token) => (
-    token.length <= 8 ? 'tsk_****' : `tsk_****${token.slice(-4)}`
-  ))
+  return String(text ?? '')
+    .replace(/tsk_[A-Za-z0-9_-]+/g, (token) => (
+      token.length <= 8 ? 'tsk_****' : `tsk_****${token.slice(-4)}`
+    ))
+    .replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1****:****@')
 }
 
 /**

@@ -17,7 +17,8 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { atomicRenameWithRetry, bundledCli, extractCliError } from './task.js'
-import { isTaskProfile, taskRegions } from './workspace.js'
+import { resolveSystemProxyEnv } from './system-proxy.js'
+import { isRegionalVerificationUrl, isTaskProfile, taskRegions } from './workspace.js'
 
 const CLI_KEY = 'DSH_TRIPO_CLI'
 const NODE_KEY = 'DSH_TRIPO_NODE'
@@ -159,10 +160,12 @@ export function readHostTripoCredentials(preferredRegion, requestedProfile) {
   if (requestedProfile) {
     const named = cfg.profiles?.[requestedProfile]
     if (named && typeof named.api_key === 'string' && named.api_key.trim()) {
-      const region = named.region === 'cn' || named.region === 'ov' ? named.region : preferredRegion
+      const explicitRegion = named.region === 'cn' || named.region === 'ov'
+      const region = explicitRegion ? named.region : preferredRegion
       return {
         key: named.api_key.trim(),
         ...(region === 'cn' || region === 'ov' ? { region } : {}),
+        explicitRegion,
         profile: requestedProfile,
         source: 'profile',
       }
@@ -170,20 +173,24 @@ export function readHostTripoCredentials(preferredRegion, requestedProfile) {
   }
   const envKey = process.env.TRIPO_API_KEY
   if (typeof envKey === 'string' && envKey.trim() && !requestedProfile) {
-    const envRegion = process.env.TRIPO_REGION || preferredRegion
+    const explicitRegion = process.env.TRIPO_REGION === 'cn' || process.env.TRIPO_REGION === 'ov'
+    const envRegion = explicitRegion ? process.env.TRIPO_REGION : preferredRegion
     return {
       key: envKey.trim(),
       ...(envRegion === 'cn' || envRegion === 'ov' ? { region: envRegion } : {}),
+      explicitRegion,
       source: 'env',
     }
   }
   const profileName = requestedProfile || process.env.TRIPO_PROFILE || cfg.active_profile || 'default'
   const entry = cfg.profiles?.[profileName]
   if (entry && typeof entry.api_key === 'string' && entry.api_key.trim()) {
-    const region = entry.region === 'cn' || entry.region === 'ov' ? entry.region : preferredRegion
+    const explicitRegion = entry.region === 'cn' || entry.region === 'ov'
+    const region = explicitRegion ? entry.region : preferredRegion
     return {
       key: entry.api_key.trim(),
       ...(region === 'cn' || region === 'ov' ? { region } : {}),
+      explicitRegion,
       profile: profileName,
       source: 'profile',
     }
@@ -243,20 +250,27 @@ function hostCleanEnv(extraEnv = {}) {
 
 const activeHostChildren = new Set()
 
-function runHostCli(cliPath, args, timeoutMs = 30_000, { background = false, extraEnv, signal } = {}) {
+async function runHostCli(cliPath, args, timeoutMs = 30_000, { background = false, extraEnv, signal } = {}) {
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error('Aborted')
+  }
+  const proxyEnv = await resolveSystemProxyEnv(process.env)
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error('Aborted')
+  }
   return new Promise((resolvePromise, rejectPromise) => {
-    if (signal?.aborted) {
-      rejectPromise(signal.reason ?? new Error('Aborted'))
-      return
-    }
     const child = spawn(process.execPath, [cliPath, ...args], {
-      env: hostCleanEnv(extraEnv),
-      stdio: background ? 'ignore' : ['ignore', 'pipe', 'pipe'],
+      env: hostCleanEnv({ ...proxyEnv, ...extraEnv }),
+      stdio: ['ignore', 'pipe', 'pipe'],
       detached: false,
       windowsHide: true,
     })
     activeHostChildren.add(child)
-    if (background) child.unref?.()
+    if (background) {
+      child.unref?.()
+      child.stdout?.unref?.()
+      child.stderr?.unref?.()
+    }
     let stdout = ''
     let stderr = ''
     const onAbort = () => {
@@ -267,12 +281,10 @@ function runHostCli(cliPath, args, timeoutMs = 30_000, { background = false, ext
       try { child.kill('SIGTERM') } catch {}
     }, timeoutMs)
     timer.unref?.()
-    if (!background) {
-      child.stdout.setEncoding('utf8')
-      child.stderr.setEncoding('utf8')
-      child.stdout.on('data', (chunk) => { if (stdout.length < 262_144) stdout += chunk })
-      child.stderr.on('data', (chunk) => { if (stderr.length < 262_144) stderr += chunk })
-    }
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => { if (stdout.length < 262_144) stdout += chunk })
+    child.stderr.on('data', (chunk) => { if (stderr.length < 262_144) stderr += chunk })
     child.on('error', (err) => {
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
@@ -290,11 +302,65 @@ function runHostCli(cliPath, args, timeoutMs = 30_000, { background = false, ext
   })
 }
 
+// Keyed by `profileKey` (`effectiveHostProfileName(profile)`) because ~/.tripo/pending-login.json
+// holds a single active device grant per host home; switching regions must cancel
+// any stale watcher for the old region immediately so cross-region URLs never bleed.
 const activeSignIns = new Map()
+const pendingRedemptions = new Map()
+
+function effectiveHostProfileName(requestedProfile, cfg = loadHostTripoConfig()) {
+  if (requestedProfile) return requestedProfile
+  return process.env.TRIPO_PROFILE || cfg?.active_profile || 'default'
+}
+
+function pendingGrantFilePath() {
+  const primaryHome = process.env.TRIPO_HOME || join(homedir(), '.tripo')
+  return join(primaryHome, 'pending-login.json')
+}
+
+function readDiskPendingSignIn(regionHint, profile) {
+  const targetProfile = effectiveHostProfileName(profile)
+  try {
+    const saved = JSON.parse(readFileSync(pendingGrantFilePath(), 'utf8'))
+    const savedRegion = saved?.region
+    const savedProfile = saved?.profile || 'default'
+    if (!taskRegions.includes(savedRegion) || savedProfile !== targetProfile) return null
+    if (regionHint && savedRegion !== regionHint) return null
+    const left = Math.floor(((saved?.expires_at ?? 0) - Date.now()) / 1000)
+    if (left <= 0) return null
+    const url = saved?.grant?.verification_url_complete
+    if (!isRegionalVerificationUrl(url, savedRegion)) return null
+    return {
+      status: 'waiting_for_approval',
+      region: savedRegion,
+      ...(profile ? { profile } : {}),
+      verification_url: url,
+      user_code: String(saved?.grant?.user_code ?? ''),
+      expires_in: left,
+    }
+  } catch {
+    return null
+  }
+}
+
+async function clearMismatchedDiskPendingGrant(expectedRegion, profile) {
+  const targetProfile = effectiveHostProfileName(profile)
+  const filePath = pendingGrantFilePath()
+  try {
+    const saved = JSON.parse(await readFile(filePath, 'utf8'))
+    if ((saved?.profile || 'default') === targetProfile && saved?.region !== expectedRegion) {
+      await unlink(filePath).catch(() => {})
+    }
+  } catch {}
+}
 
 /** Release any in-flight host CLI probes or device-login watchers when the plugin disables or unloads. */
 export function disposeHostSignIns() {
+  for (const entry of activeSignIns.values()) {
+    try { entry.controller.abort() } catch {}
+  }
   activeSignIns.clear()
+  pendingRedemptions.clear()
   for (const child of activeHostChildren) {
     try { child.kill('SIGTERM') } catch {}
   }
@@ -302,18 +368,29 @@ export function disposeHostSignIns() {
 }
 
 export function getPendingSignIn(region, profile) {
-  if (region && taskRegions.includes(region)) {
-    return activeSignIns.get(`${region}:${profile ?? 'default'}`) ?? null
+  if (region !== undefined && !taskRegions.includes(region)) return null
+  const profileKey = effectiveHostProfileName(profile)
+  const entry = activeSignIns.get(profileKey)
+  if (entry) {
+    const left = Math.floor((entry.expiresAt - Date.now()) / 1000)
+    if (left <= 0) {
+      try { entry.controller.abort() } catch {}
+      activeSignIns.delete(profileKey)
+    } else if (!region || entry.view.region === region) {
+      return { ...entry.view, expires_in: left }
+    } else {
+      return null
+    }
   }
-  for (const entry of activeSignIns.values()) return entry
-  return null
+  return readDiskPendingSignIn(region, profile)
 }
 
 /**
  * Start a browser device-auth login on the host (outside the sandbox) and poll for
  * completion in the background so ~/.tripo/config.json updates as soon as approved.
  * Also handles immediate grant redemption (`status: 'logged_in'`) when a pending browser
- * grant was already approved before a retry/reload.
+ * grant was already approved before a retry/reload, and cancels any prior watcher on a
+ * different region so `cn` and `ov` device codes never collide.
  */
 export async function signInOnHost({ region, profile: rawProfile, runner, signal } = {}) {
   const profile = rawProfile === '' || rawProfile === null ? undefined : rawProfile
@@ -323,8 +400,16 @@ export async function signInOnHost({ region, profile: rawProfile, runner, signal
   if (profile !== undefined && !isTaskProfile(profile)) {
     throw new Error('Invalid Tripo profile name.')
   }
-  const slotKey = `${region}:${profile ?? 'default'}`
-  if (activeSignIns.has(slotKey)) return activeSignIns.get(slotKey)
+  invalidateHostTripoCache()
+  const profileKey = effectiveHostProfileName(profile)
+  const priorCred = readHostTripoCredentials(undefined, profile)
+  const startedKey = priorCred?.key ?? ''
+  const existing = activeSignIns.get(profileKey)
+  if (existing && existing.view.region !== region) {
+    try { existing.controller.abort() } catch {}
+    activeSignIns.delete(profileKey)
+  }
+  await clearMismatchedDiskPendingGrant(region, profile)
 
   const cliPath = bundledCli()
   const execCli = runner ?? ((args, timeoutMs, opts) => {
@@ -336,8 +421,12 @@ export async function signInOnHost({ region, profile: rawProfile, runner, signal
   const payload = started?.data ?? {}
   if (started.exitCode === 0 && payload.status === 'logged_in') {
     const resolvedRegion = taskRegions.includes(payload.region) ? payload.region : region
+    const live = activeSignIns.get(profileKey)
+    if (live) {
+      try { live.controller.abort() } catch {}
+      activeSignIns.delete(profileKey)
+    }
     invalidateHostTripoCache()
-    activeSignIns.delete(slotKey)
     return {
       status: 'logged_in',
       region: resolvedRegion,
@@ -347,29 +436,70 @@ export async function signInOnHost({ region, profile: rawProfile, runner, signal
       expires_in: 0,
     }
   }
-  if (started.exitCode !== 0 || typeof payload.verification_url !== 'string' || !payload.verification_url.startsWith('https://')) {
+  if (started.exitCode !== 0 || !isRegionalVerificationUrl(payload.verification_url, region)) {
     throw new Error(extractCliError(payload, 'Tripo CLI could not start browser device sign-in.', started?.stderr))
   }
   const expiresIn = typeof payload.expires_in === 'number' && payload.expires_in > 0 ? payload.expires_in : 600
+  const userCode = String(payload.user_code ?? '')
   const view = {
     status: 'waiting_for_approval',
     region,
     ...(profile ? { profile } : {}),
     verification_url: payload.verification_url,
-    user_code: String(payload.user_code ?? ''),
+    user_code: userCode,
     expires_in: expiresIn,
   }
-  activeSignIns.set(slotKey, view)
+
+  const current = activeSignIns.get(profileKey)
+  if (current && current.view.region === region && current.view.user_code === userCode && !current.controller.signal.aborted) {
+    current.view = view
+    current.expiresAt = Date.now() + expiresIn * 1000
+    return view
+  }
+  if (current) {
+    try { current.controller.abort() } catch {}
+    activeSignIns.delete(profileKey)
+  }
+
+  const controller = new AbortController()
+  const record = { view, startedKey, expiresAt: Date.now() + expiresIn * 1000, controller }
+  activeSignIns.set(profileKey, record)
   Promise.resolve()
-    .then(() => execCli(baseArgs, (expiresIn + 30) * 1000, { background: true }))
+    .then(() => execCli(baseArgs, (expiresIn + 30) * 1000, { background: true, signal: controller.signal }))
     .then((done) => {
       if (done?.exitCode === 0) invalidateHostTripoCache()
     })
     .catch(() => {})
     .finally(() => {
-      if (activeSignIns.get(slotKey) === view) activeSignIns.delete(slotKey)
+      if (activeSignIns.get(profileKey) === record) activeSignIns.delete(profileKey)
     })
   return view
+}
+
+async function redeemParkedPendingGrantOnce({ profileKey, profile, parkedRegion, execCli, signal }) {
+  signal?.throwIfAborted?.()
+  let task = pendingRedemptions.get(profileKey)
+  if (!task) {
+    // Do not bind the shared single-use device_code redemption subprocess to an individual UI
+    // caller's React useEffect AbortSignal (which could SIGTERM `tripo login --no-wait` after
+    // `clearPendingGrant()` and before `saveConfig()`); `disposeHostSignIns()` owns unload cleanup.
+    const checkArgs = ['login', '--region', parkedRegion, ...(profile ? ['--profile', profile] : []), '--no-open', '--json', '--no-wait']
+    task = execCli(checkArgs, 15_000, { background: false })
+      .then((redeemed) => {
+        if (redeemed?.exitCode === 0 && redeemed?.data?.status === 'logged_in') {
+          invalidateHostTripoCache()
+          return true
+        }
+        return false
+      })
+      .finally(() => {
+        if (pendingRedemptions.get(profileKey) === task) pendingRedemptions.delete(profileKey)
+      })
+    pendingRedemptions.set(profileKey, task)
+  }
+  const ok = await task
+  signal?.throwIfAborted?.()
+  return ok
 }
 
 /**
@@ -382,13 +512,53 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
   if (profile !== undefined && !isTaskProfile(profile)) {
     throw new Error('Invalid Tripo profile name.')
   }
+  const cliPath = bundledCli()
+  const execCli = runner ?? ((args, timeoutMs, opts) => {
+    if (!cliPath) throw new Error('Bundled Tripo CLI is unavailable on this host.')
+    return runHostCli(cliPath, args, timeoutMs, opts)
+  })
+
   invalidateHostTripoCache()
+  const profileKey = effectiveHostProfileName(profile)
+  let cred = readHostTripoCredentials(regionHint, profile)
+
+  // Always check the profile's actual parked grant without regionHint filtering so a
+  // chat `tripo_sign_in(ov)` grant is never hidden by `defaultRegion='cn'` or `'auto'`.
+  // Also allow redeeming when the user is switching regions (`cred.region !== parked.region`).
+  const tryRedeemParked = async (allowOverwriteExisting = false) => {
+    if (activeSignIns.has(profileKey)) return false
+    const parked = readDiskPendingSignIn(undefined, profile)
+    if (!parked) return false
+    if (cred?.key && !allowOverwriteExisting && cred.region === parked.region) return false
+    try {
+      const ok = await redeemParkedPendingGrantOnce({
+        profileKey,
+        profile,
+        parkedRegion: parked.region,
+        execCli,
+        signal,
+      })
+      if (ok) {
+        cred = readHostTripoCredentials(regionHint, profile)
+        return true
+      }
+    } catch {
+      signal?.throwIfAborted?.()
+    }
+    return false
+  }
+
+  await tryRedeemParked(false)
+
   const hasStoredProfile = hasAnyStoredHostProfiles()
-  const cred = readHostTripoCredentials(regionHint, profile)
-  const pending = getPendingSignIn(regionHint, profile)
-  const fallbackRegion = cred?.region ?? regionHint ?? pending?.region ?? 'ov'
+  // Return the profile's active pending login regardless of `regionHint` so chat-initiated
+  // `ov` device logins immediately trigger UI polling and region sync; the UI still validates
+  // `pending.region === siteRegion` before rendering a device box for a manually chosen site.
+  const currentPending = () => getPendingSignIn(undefined, profile)
 
   if (!cred?.key) {
+    const pending = currentPending()
+    const fallbackRegion = pending?.region ?? regionHint ?? 'ov'
     return {
       connected: false,
       ...(regionHint ? { region: regionHint } : {}),
@@ -398,20 +568,45 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
     }
   }
 
-  const cliPath = bundledCli()
-  const execCli = runner ?? ((args, timeoutMs, opts) => {
-    if (!cliPath) throw new Error('Bundled Tripo CLI is unavailable on this host.')
-    return runHostCli(cliPath, args, timeoutMs, opts)
-  })
-  const probeRegion = cred.region ?? regionHint
-  const extraEnv = {
-    TRIPO_API_KEY: cred.key,
-    ...(probeRegion ? { TRIPO_REGION: probeRegion } : {}),
+  const probeWhoami = async (targetCred) => {
+    const pRegion = targetCred.region ?? regionHint
+    let res = await execCli(['whoami', '--json'], 15_000, {
+      background: false,
+      extraEnv: {
+        TRIPO_API_KEY: targetCred.key,
+        ...(pRegion ? { TRIPO_REGION: pRegion } : {}),
+      },
+      signal,
+    })
+    if (res.exitCode === 3 && !targetCred.explicitRegion) {
+      const alternateRegion = (pRegion ?? 'ov') === 'cn' ? 'ov' : 'cn'
+      const retry = await execCli(['whoami', '--json'], 15_000, {
+        background: false,
+        extraEnv: { TRIPO_API_KEY: targetCred.key, TRIPO_REGION: alternateRegion },
+        signal,
+      })
+      if (retry.exitCode === 0) res = retry
+    }
+    return { res, probeRegion: pRegion }
   }
+
+  const probeRegionFallback = cred.region ?? regionHint
   try {
-    const res = await execCli(['whoami', '--json'], 15_000, { background: false, extraEnv, signal })
+    let { res, probeRegion } = await probeWhoami(cred)
+    // If an old stored key expired/was revoked (exitCode 3) and a parked re-login grant was approved, redeem it now.
+    if (res.exitCode === 3 && await tryRedeemParked(true) && cred?.key) {
+      ({ res, probeRegion } = await probeWhoami(cred))
+    }
     const data = res?.data ?? {}
     if (res.exitCode === 0 && taskRegions.includes(data.region) && Number.isFinite(data.balance)) {
+      const live = activeSignIns.get(profileKey)
+      // Abort an active sign-in watcher ONLY once a NEW key for the watcher's target region has actually landed;
+      // otherwise a user switching from a connected `cn` account to `ov` would have their `ov` watcher killed on the first poll!
+      if (live && data.region === live.view.region && cred.key !== live.startedKey) {
+        try { live.controller.abort() } catch {}
+        activeSignIns.delete(profileKey)
+      }
+      const pending = currentPending()
       return {
         connected: true,
         region: data.region,
@@ -422,8 +617,10 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
         balance: data.balance,
         ...(Number.isFinite(data.frozen) ? { frozen: data.frozen } : {}),
         topUpUrl: topUpUrlForRegion(data.region),
+        ...(pending ? { pendingLogin: pending } : {}),
       }
     }
+    const pending = currentPending()
     return {
       connected: false,
       ...(probeRegion ? { region: probeRegion } : {}),
@@ -437,14 +634,15 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
     }
   } catch (err) {
     signal?.throwIfAborted?.()
+    const pending = currentPending()
     return {
       connected: false,
-      ...(probeRegion ? { region: probeRegion } : {}),
+      ...(probeRegionFallback ? { region: probeRegionFallback } : {}),
       source: cred.source,
       hasStoredProfile,
       ...(cred.profile ? { profile: cred.profile } : {}),
       maskedKey: maskTripoApiKey(cred.key),
-      topUpUrl: topUpUrlForRegion(probeRegion ?? 'ov'),
+      topUpUrl: topUpUrlForRegion(probeRegionFallback ?? 'ov'),
       error: extractCliError(null, err instanceof Error ? err.message : 'Could not verify Tripo account status.'),
       ...(pending ? { pendingLogin: pending } : {}),
     }
@@ -504,7 +702,11 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
     },
   }
   await writeHostTripoConfigAtomically(nextConfig)
-  activeSignIns.delete(`${region}:${profile}`)
+  const savedRecord = activeSignIns.get(profile)
+  if (savedRecord) {
+    try { savedRecord.controller.abort() } catch {}
+    activeSignIns.delete(profile)
+  }
 
   const envKey = process.env.TRIPO_API_KEY
   if (typeof envKey === 'string' && envKey.trim()) {
@@ -555,7 +757,25 @@ export async function signOutHostTripoAccount({ profile: rawProfile, runner, sig
       profiles,
     })
   }
-  for (const r of taskRegions) activeSignIns.delete(`${r}:${targetProfile}`)
+  if (!profile) {
+    for (const entry of activeSignIns.values()) {
+      try { entry.controller.abort() } catch {}
+    }
+    activeSignIns.clear()
+    await unlink(pendingGrantFilePath()).catch(() => {})
+  } else {
+    const existing = activeSignIns.get(targetProfile)
+    if (existing) {
+      try { existing.controller.abort() } catch {}
+      activeSignIns.delete(targetProfile)
+    }
+    try {
+      const parked = JSON.parse(await readFile(pendingGrantFilePath(), 'utf8'))
+      if ((parked?.profile ?? 'default') === targetProfile) {
+        await unlink(pendingGrantFilePath()).catch(() => {})
+      }
+    } catch {}
+  }
 
   const envKey = process.env.TRIPO_API_KEY
   if (typeof envKey === 'string' && envKey.trim()) {

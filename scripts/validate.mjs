@@ -87,7 +87,7 @@ for (const [expKey, expVal] of [['.', './index.js'], ['./client', './dist/client
 
 const requiredFiles = [
   'index.js', 'account.js', 'cli-shim.js', 'jobs.js', 'workspace.js', 'task.js', 'resume.js',
-  'paid.js', 'service.js', 'shell-env.js', 'retexture.js', 'versions.js', 'batch.js',
+  'paid.js', 'service.js', 'shell-env.js', 'system-proxy.js', 'retexture.js', 'versions.js', 'batch.js',
   'creator.js', 'connector.js', 'dist/client.js', 'dist/client.viewer.js',
   'dist/schemastery.js', 'dist/tripo-cli.js', 'docs/*.md', 'cordis.patch.yml',
   'icon.svg', 'locale/*.json', 'skills',

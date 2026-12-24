@@ -88,13 +88,25 @@ export const textureRemotePackage = '@vastai/tripo-dsh-retexture'
 export const accountRemotePackage = '@vastai/tripo-dsh-account'
 export const previewModelExtensions = Object.freeze(['glb', 'fbx', 'obj', 'stl'])
 
+export function isRegionalVerificationUrl(url, region) {
+  if (typeof url !== 'string' || !taskRegions.includes(region)) return false
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'https:') return false
+    const expectedHost = region === 'cn' ? 'developers.tripo3d.com' : 'developers.tripo3d.ai'
+    return parsed.hostname === expectedHost
+  } catch {
+    return false
+  }
+}
+
 function validatePendingLogin(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('Invalid pending Tripo sign-in.')
   const isLogged = value.status === 'logged_in'
   const isWaiting = value.status === 'waiting_for_approval'
   if ((!isWaiting && !isLogged) || !taskRegions.includes(value.region)
     || (value.profile !== undefined && !isTaskProfile(value.profile))
-    || typeof value.verification_url !== 'string' || !value.verification_url.startsWith('https://')
+    || !isRegionalVerificationUrl(value.verification_url, value.region)
     || typeof value.user_code !== 'string'
     || !Number.isFinite(value.expires_in) || (isWaiting ? value.expires_in <= 0 : value.expires_in < 0)) {
     throw new TypeError('Invalid pending Tripo sign-in payload.')

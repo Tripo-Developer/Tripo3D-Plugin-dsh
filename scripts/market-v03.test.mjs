@@ -11,6 +11,7 @@ import { disposeAllTripoJobs, extractObservedTaskIds, extractProgressSummary, ha
 import { classifyTripoArgs, createTripoService, prepareTripoArgs, registerTripoInspect, registerTripoPassthrough } from '../plugin/service.js'
 import {
   disposeHostSignIns,
+  getPendingSignIn,
   inspectHostTripoAccount,
   invalidateHostTripoCache,
   maskTripoApiKey,
@@ -19,9 +20,16 @@ import {
   signInOnHost,
   signOutHostTripoAccount,
 } from '../plugin/shell-env.js'
+import {
+  invalidateSystemProxyCache,
+  parseMacScutilProxy,
+  parseWindowsRegistryProxy,
+  probeProxyEndpointReachable,
+  resolveSystemProxyEnv,
+} from '../plugin/system-proxy.js'
 import { atomicRenameWithRetry, extractCliError, formatTripoShellCommand, longCommandTimeoutMs, runTripo, verifyWorkspaceRegularFile } from '../plugin/task.js'
 import { findTextureSource } from '../plugin/versions.js'
-import { accountEndpoints, passthroughToolName, workspaceGlbPath, workspaceModelPath } from '../plugin/workspace.js'
+import { accountEndpoints, isRegionalVerificationUrl, passthroughToolName, workspaceGlbPath, workspaceModelPath } from '../plugin/workspace.js'
 
 const execFileAsync = promisify(execFile)
 const ROOT = resolve(import.meta.dirname, '..')
@@ -919,4 +927,295 @@ test('Windows PowerShell & Electron Desktop bridge: & call operator, zero inline
   const cfgParsed = JSON.parse(cfgOut.trim())
   assert.equal(cfgParsed.active_profile, 'studio')
   assert.equal(cfgParsed.config?.profiles?.studio?.region, 'cn')
+})
+
+test('v0.3.3 regressions: OS system-proxy detection + dead-loopback guard, cn->ov pending-login isolation, parked grant redemption, and sandboxed shell login block', async (t) => {
+  const net = await import('node:net')
+  const scratch = await realpath(await mkdtemp(join(tmpdir(), 'tripo-v033-test-')))
+  const prevTripoHome = process.env.TRIPO_HOME
+  const prevApiKey = process.env.TRIPO_API_KEY
+  const prevRegion = process.env.TRIPO_REGION
+  process.env.TRIPO_HOME = scratch
+  delete process.env.TRIPO_API_KEY
+  delete process.env.TRIPO_REGION
+  invalidateHostTripoCache()
+  invalidateSystemProxyCache()
+  t.after(async () => {
+    disposeHostSignIns()
+    invalidateHostTripoCache()
+    invalidateSystemProxyCache()
+    if (prevTripoHome === undefined) delete process.env.TRIPO_HOME
+    else process.env.TRIPO_HOME = prevTripoHome
+    if (prevApiKey === undefined) delete process.env.TRIPO_API_KEY
+    else process.env.TRIPO_API_KEY = prevApiKey
+    if (prevRegion === undefined) delete process.env.TRIPO_REGION
+    else process.env.TRIPO_REGION = prevRegion
+    await rm(scratch, { recursive: true, force: true })
+  })
+
+  // 1. Windows Registry & macOS scutil system proxy parsers
+  const winSingle = parseWindowsRegistryProxy([
+    'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+    '    ProxyEnable    REG_DWORD    0x1',
+    '    ProxyServer    REG_SZ    127.0.0.1:7897',
+    '    ProxyOverride    REG_SZ    localhost;127.*;10.*;*.corp.local;<local>',
+  ].join('\r\n'))
+  assert.equal(winSingle.httpsProxy, 'http://127.0.0.1:7897')
+  assert.equal(winSingle.httpProxy, 'http://127.0.0.1:7897')
+  assert.ok(winSingle.noProxy.includes('.corp.local'))
+  assert.ok(!winSingle.noProxy.includes('127.*'))
+  assert.ok(!winSingle.noProxy.includes('<local>'))
+
+  const winPerScheme = parseWindowsRegistryProxy([
+    '    ProxyEnable    REG_DWORD    0x1',
+    '    ProxyServer    REG_SZ    http=127.0.0.1:7890;https=127.0.0.1:7897;socks=127.0.0.1:7898',
+  ].join('\r\n'))
+  assert.equal(winPerScheme.httpProxy, 'http://127.0.0.1:7890')
+  assert.equal(winPerScheme.httpsProxy, 'http://127.0.0.1:7897')
+
+  assert.equal(parseWindowsRegistryProxy('    ProxyEnable    REG_DWORD    0x0\r\n    ProxyServer    REG_SZ    127.0.0.1:7897'), null)
+  const winAuthEq = parseWindowsRegistryProxy([
+    '    ProxyEnable    REG_DWORD    0x1',
+    '    ProxyServer    REG_SZ    http://proxyuser:pa=ss==@proxy.corp.local:8080',
+  ].join('\r\n'))
+  assert.equal(winAuthEq.httpsProxy, 'http://proxyuser:pa%3Dss%3D%3D@proxy.corp.local:8080')
+  assert.equal(extractCliError({ error: 'proxy connect failed: http://proxyuser:pa=ss==@proxy.corp.local:8080' }), 'proxy connect failed: http://****:****@proxy.corp.local:8080')
+
+  assert.equal(parseMacScutilProxy('<dictionary> {\n  ProxyAutoConfigEnable : 1\n  ProxyAutoConfigURLString : http://127.0.0.1:59139/proxy.pac\n}'), null)
+  const macExplicit = parseMacScutilProxy('<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7897\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7897\n  HTTPSProxy : ::1\n}')
+  assert.equal(macExplicit.httpProxy, 'http://127.0.0.1:7897')
+  assert.equal(macExplicit.httpsProxy, 'http://[::1]:7897')
+
+  // 2. Live loopback TCP liveness check: active proxy injected, closed proxy skipped so direct cn never breaks
+  const dummyProxy = net.createServer((sock) => sock.destroy())
+  await new Promise((res) => dummyProxy.listen(0, '127.0.0.1', res))
+  const livePort = dummyProxy.address().port
+  assert.equal(await probeProxyEndpointReachable(`http://127.0.0.1:${livePort}`), true)
+  assert.equal(await probeProxyEndpointReachable(`http://localhost:${livePort}`), true)
+  const activeOverlay = await resolveSystemProxyEnv({}, {
+    platform: 'win32',
+    reader: () => ({
+      httpProxy: `http://127.0.0.1:${livePort}`,
+      httpsProxy: `http://127.0.0.1:${livePort}`,
+      noProxy: 'localhost,127.0.0.1',
+    }),
+  })
+  assert.equal(activeOverlay.HTTPS_PROXY, `http://127.0.0.1:${livePort}`)
+  assert.equal(activeOverlay.NODE_USE_ENV_PROXY, '1')
+
+  await new Promise((res) => dummyProxy.close(res))
+  assert.equal(await probeProxyEndpointReachable(`http://127.0.0.1:${livePort}`), false)
+  const deadOverlay = await resolveSystemProxyEnv({}, {
+    platform: 'win32',
+    reader: () => ({
+      httpProxy: `http://127.0.0.1:${livePort}`,
+      httpsProxy: `http://127.0.0.1:${livePort}`,
+      noProxy: 'localhost,127.0.0.1',
+    }),
+  })
+  assert.deepEqual(deadOverlay, {})
+
+  // ALL_PROXY http(s) mirrors onto HTTPS_PROXY/HTTP_PROXY for tripo-cli
+  const allOverlay = await resolveSystemProxyEnv({ ALL_PROXY: 'http://127.0.0.1:7897' })
+  assert.equal(allOverlay.HTTPS_PROXY, 'http://127.0.0.1:7897')
+  assert.equal(allOverlay.HTTP_PROXY, 'http://127.0.0.1:7897')
+
+  // 3. Regional verification URL strictness & cn -> ov pending-login cancellation (zero cross-region bleed)
+  assert.equal(isRegionalVerificationUrl('https://developers.tripo3d.ai/en/cli-auth?code=TB3W-A485', 'ov'), true)
+  assert.equal(isRegionalVerificationUrl('https://developers.tripo3d.com/zh/cli-auth?code=EGMC-8C2A', 'ov'), false)
+  assert.equal(isRegionalVerificationUrl('https://developers.tripo3d.com/zh/cli-auth?code=EGMC-8C2A', 'cn'), true)
+
+  let cnWatcherAborted = false
+  let releaseOvWatcher
+  await writeFile(join(scratch, 'pending-login.json'), JSON.stringify({
+    region: 'cn',
+    profile: 'default',
+    expires_at: Date.now() + 360_000,
+    grant: {
+      device_code: 'dev-cn',
+      user_code: 'EGMC-8C2A',
+      verification_url_complete: 'https://developers.tripo3d.com/zh/cli-auth?code=EGMC-8C2A',
+      expires_in: 360,
+    },
+  }))
+
+  const switchRunner = (args, _timeout, opts) => {
+    const reqRegion = args[args.indexOf('--region') + 1]
+    const isNoWait = args.includes('--no-wait')
+    if (isNoWait) {
+      const url = reqRegion === 'cn'
+        ? 'https://developers.tripo3d.com/zh/cli-auth?code=EGMC-8C2A'
+        : 'https://developers.tripo3d.ai/en/cli-auth?code=TB3W-A485'
+      const code = reqRegion === 'cn' ? 'EGMC-8C2A' : 'TB3W-A485'
+      return Promise.resolve({ exitCode: 0, data: { status: 'pending', region: reqRegion, verification_url: url, user_code: code, expires_in: 900 } })
+    }
+    return new Promise((res) => {
+      opts?.signal?.addEventListener('abort', () => {
+        if (reqRegion === 'cn') cnWatcherAborted = true
+        res({ exitCode: 143, data: {} })
+      }, { once: true })
+      if (reqRegion === 'ov') {
+        releaseOvWatcher = () => res({ exitCode: 0, data: { status: 'logged_in', region: 'ov' } })
+      }
+    })
+  }
+
+  const cnPending = await signInOnHost({ region: 'cn', runner: switchRunner })
+  assert.equal(cnPending.region, 'cn')
+  assert.match(cnPending.verification_url, /^https:\/\/developers\.tripo3d\.com\//)
+  assert.equal(getPendingSignIn('ov'), null, 'ov query must never return cn pending login')
+
+  const ovPending = await signInOnHost({ region: 'ov', runner: switchRunner })
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(cnWatcherAborted, true, 'switching from cn to ov must immediately abort the stale cn watcher')
+  assert.equal(ovPending.region, 'ov')
+  assert.equal(ovPending.verification_url, 'https://developers.tripo3d.ai/en/cli-auth?code=TB3W-A485')
+  assert.equal(getPendingSignIn(undefined)?.region, 'ov', 'unscoped status query must now return ov, never stale cn')
+  assert.equal(getPendingSignIn('cn'), null, 'stale cn pending login must be gone')
+  releaseOvWatcher?.()
+  disposeHostSignIns()
+
+  // Mismatched regional URL from runner is rejected fail-closed
+  await assert.rejects(
+    signInOnHost({
+      region: 'ov',
+      runner: async () => ({
+        exitCode: 0,
+        data: { status: 'pending', region: 'cn', verification_url: 'https://developers.tripo3d.com/zh/cli-auth?code=WRONG', user_code: 'WRONG', expires_in: 600 },
+      }),
+    }),
+    /could not start browser device sign-in/i,
+  )
+
+  // 4. Parked pending-login.json auto-redeems (deduplicated) even under region:'cn' hint or existing cn profile
+  const oldCnKey = 'tsk_cn_old_connected_key_1111'
+  const ovKey = 'tsk_ov_redeemed_secret_key_2680'
+  await writeFile(join(scratch, 'config.json'), JSON.stringify({
+    active_profile: 'studio',
+    profiles: { studio: { api_key: oldCnKey, region: 'cn' } },
+  }))
+  await writeFile(join(scratch, 'pending-login.json'), JSON.stringify({
+    region: 'ov',
+    profile: 'studio',
+    expires_at: Date.now() + 600_000,
+    grant: {
+      device_code: 'dev-ov-approved',
+      user_code: 'TB3W-A485',
+      verification_url_complete: 'https://developers.tripo3d.ai/en/cli-auth?code=TB3W-A485',
+      expires_in: 600,
+    },
+  }))
+  let redeemCalls = 0
+  const redeemRunner = async (args, _timeout, opts) => {
+    if (args[0] === 'login' && args.includes('--no-wait')) {
+      redeemCalls += 1
+      await new Promise((r) => setTimeout(r, 20))
+      await writeFile(join(scratch, 'config.json'), JSON.stringify({
+        active_profile: 'studio',
+        profiles: { studio: { api_key: ovKey, region: 'ov' } },
+      }))
+      await rm(join(scratch, 'pending-login.json'), { force: true })
+      return { exitCode: 0, data: { status: 'logged_in', region: 'ov', balance: 2680 } }
+    }
+    if (args[0] === 'whoami') {
+      assert.equal(opts?.extraEnv?.TRIPO_API_KEY, ovKey)
+      assert.equal(opts?.extraEnv?.TRIPO_REGION, 'ov')
+      return { exitCode: 0, data: { region: 'ov', balance: 2680, frozen: 0 } }
+    }
+    return { exitCode: 1, data: {} }
+  }
+  const [redeemedA, redeemedB] = await Promise.all([
+    inspectHostTripoAccount({ region: 'cn', runner: redeemRunner }),
+    inspectHostTripoAccount({ runner: redeemRunner }),
+  ])
+  assert.equal(redeemCalls, 1, 'concurrent status refreshes must share one single-use device_code redemption')
+  assert.equal(redeemedA.connected, true)
+  assert.equal(redeemedA.region, 'ov')
+  assert.equal(redeemedA.profile, 'studio')
+  assert.equal(redeemedA.balance, 2680)
+  assert.equal(redeemedB.connected, true)
+  assert.equal(redeemedB.region, 'ov')
+
+  // 4b. Switching from a currently connected `cn` account to `ov` keeps the `ov` watcher & pendingLogin alive until the new `ov` key lands
+  await writeFile(join(scratch, 'config.json'), JSON.stringify({
+    active_profile: 'default',
+    profiles: { default: { api_key: oldCnKey, region: 'cn' } },
+  }))
+  invalidateHostTripoCache()
+  let ovSwitchWatcherAborted = false
+  let finishOvSwitchWatcher
+  const liveSwitchRunner = (args, _t, opts) => {
+    if (args[0] === 'login' && args.includes('--no-wait')) {
+      return Promise.resolve({
+        exitCode: 0,
+        data: { status: 'pending', region: 'ov', verification_url: 'https://developers.tripo3d.ai/en/cli-auth?code=SWTC-9999', user_code: 'SWTC-9999', expires_in: 900 },
+      })
+    }
+    if (args[0] === 'login') {
+      return new Promise((res) => {
+        opts?.signal?.addEventListener('abort', () => {
+          ovSwitchWatcherAborted = true
+          res({ exitCode: 143, data: {} })
+        }, { once: true })
+        finishOvSwitchWatcher = async () => {
+          await writeFile(join(scratch, 'config.json'), JSON.stringify({
+            active_profile: 'default',
+            profiles: { default: { api_key: ovKey, region: 'ov' } },
+          }))
+          res({ exitCode: 0, data: { status: 'logged_in', region: 'ov', balance: 2680 } })
+        }
+      })
+    }
+    if (args[0] === 'whoami') {
+      const isNewOv = opts?.extraEnv?.TRIPO_API_KEY === ovKey
+      return Promise.resolve({
+        exitCode: 0,
+        data: isNewOv ? { region: 'ov', balance: 2680, frozen: 0 } : { region: 'cn', balance: 150, frozen: 0 },
+      })
+    }
+    return Promise.resolve({ exitCode: 1, data: {} })
+  }
+  await signInOnHost({ region: 'ov', runner: liveSwitchRunner })
+  await new Promise((r) => setTimeout(r, 15))
+  const midSwitchStatus = await inspectHostTripoAccount({ runner: liveSwitchRunner })
+  assert.equal(ovSwitchWatcherAborted, false, 'inspecting old connected cn account must NOT abort in-flight ov sign-in watcher')
+  assert.equal(midSwitchStatus.connected, true)
+  assert.equal(midSwitchStatus.region, 'cn')
+  assert.equal(midSwitchStatus.pendingLogin?.region, 'ov')
+  assert.equal(midSwitchStatus.pendingLogin?.user_code, 'SWTC-9999')
+
+  await finishOvSwitchWatcher()
+  await new Promise((r) => setTimeout(r, 15))
+  const postSwitchStatus = await inspectHostTripoAccount({ runner: liveSwitchRunner })
+  assert.equal(postSwitchStatus.connected, true)
+  assert.equal(postSwitchStatus.region, 'ov')
+  assert.equal(postSwitchStatus.balance, 2680)
+  assert.equal(postSwitchStatus.pendingLogin, undefined)
+
+  // 5. Env TRIPO_API_KEY without TRIPO_REGION auto-falls back from cn hint to ov on exitCode 3
+  await rm(join(scratch, 'config.json'), { force: true })
+  process.env.TRIPO_API_KEY = ovKey
+  invalidateHostTripoCache()
+  const envFallbackStatus = await inspectHostTripoAccount({
+    region: 'cn',
+    runner: async (args, _t, opts) => {
+      if (args[0] === 'whoami' && opts?.extraEnv?.TRIPO_REGION === 'cn') {
+        return { exitCode: 3, data: { error: 'Authentication failed', exit_code: 3 } }
+      }
+      return { exitCode: 0, data: { region: 'ov', balance: 2680, frozen: 0 } }
+    },
+  })
+  assert.equal(envFallbackStatus.connected, true)
+  assert.equal(envFallbackStatus.region, 'ov')
+  assert.equal(envFallbackStatus.source, 'env')
+  delete process.env.TRIPO_API_KEY
+
+  // 6. Sandboxed DSH_SHELL=1 blocks `cli-shim.js login` so credentials cannot be stranded in sandbox temp dir
+  await assert.rejects(
+    execFileAsync(process.execPath, [SHIM_PATH, 'login', '--region', 'ov', '--no-wait', '--json'], {
+      cwd: scratch,
+      env: { ...process.env, DSH_SHELL: '1' },
+    }),
+    (err) => err.code === 2 && /tripo_sign_in/.test(err.stdout || err.stderr),
+  )
 })

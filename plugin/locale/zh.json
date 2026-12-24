@@ -71,6 +71,7 @@
     "accountSignOut": "退出当前账号",
     "accountClearStoredProfile": "清除本机保存凭据",
     "accountSignedOut": "已清除本机保存的 Tripo 账号凭据。",
+    "accountSignInFailed": "未能发起所选站点的浏览器授权，请检查网络连接或系统代理设置后重试。",
     "accountAuthFailed": "凭据验证失败，请核对所选站点（中国大陆 / 国际）与密钥是否匹配。",
     "accountBillingNotice": "付费生成与后处理消耗你的 Tripo 账号积分（由 VAST / Tripo 官方计费，非 DeepSeek 官方收费），每次扣费前均会弹窗确认。",
     "creatorTemplates": "创作模板",

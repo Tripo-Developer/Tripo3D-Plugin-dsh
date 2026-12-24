@@ -55,6 +55,7 @@
     "accountSignOut": "Disconnect account",
     "accountClearStoredProfile": "Clear stored profile",
     "accountSignedOut": "Stored Tripo credentials cleared.",
+    "accountSignInFailed": "Could not start browser authorization for the selected site. Check your network or system proxy and try again.",
     "accountAuthFailed": "Could not verify Tripo credentials. Check your site region and key.",
     "accountBillingNotice": "Paid 3D operations consume Tripo credits billed by VAST / Tripo (not DeepSeek) and always ask for confirmation first.",
     "creatorTemplates": "Creation templates",

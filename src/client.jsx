@@ -11,7 +11,7 @@ import {
 import cube from './meshopt-cube.glb'
 import fox from './fox.glb'
 import { registerAssetLibrary } from './assets.jsx'
-import { registerCreatorClient, setTripoAccountApi, useTripoAccount } from './creator.jsx'
+import { notifyTripoAccountChanged, registerCreatorClient, setTripoAccountApi, useTripoAccount } from './creator.jsx'
 import { FullscreenApproval, ModelOperationForm, motionLabel, useTextureVersions } from './retexture.jsx'
 
 let viewerModule
@@ -110,15 +110,21 @@ function SessionTaskRecovery({ sessionId, resume, openTask }) {
         const reply = await resume(sessionId, signal)
         if (signal.aborted) return
         if (!reply.ok) throw new Error('Task recovery unavailable')
+        let sawTerminal = false
         for (const receipt of reply.value.tasks) {
           const autoKey = `${sessionId}/${taskRecoveryKey(receipt)}`
+          const prevStatus = workspaceFor(sessionId).tasks.get(taskRecoveryKey(receipt))?.status
           const hadModel = Boolean(workspaceFor(sessionId).tasks.get(taskRecoveryKey(receipt))?.modelPath)
           remember(sessionId, [receipt.taskId], undefined, receipt, true)
+          if (receipt.status !== prevStatus && ['success', 'failed', 'cancelled'].includes(receipt.status)) {
+            sawTerminal = true
+          }
           if (receipt.status === 'success' && receipt.modelPath && !hadModel && !autoOpenedTasks.has(autoKey)) {
             autoOpenedTasks.add(autoKey)
             openTask?.(receipt)
           }
         }
+        if (sawTerminal) notifyTripoAccountChanged()
         failures = 0
         if (!reply.value.polling) {
           if (warmupLeft <= 0) return
@@ -638,8 +644,10 @@ function PassthroughCard({ block, phase, sessionId, openTask, t, ...props }) {
   useEffect(() => {
     if (phase !== 'result' || jobStarted) {
       pokeRecovery(sessionId)
+      if (phase === 'result') notifyTripoAccountChanged()
       return
     }
+    notifyTripoAccountChanged()
     for (const receipt of readPassthroughReceipts(content)) {
       const autoKey = `${sessionId}/${taskRecoveryKey(receipt)}`
       const hadModel = Boolean(workspaceFor(sessionId).tasks.get(taskRecoveryKey(receipt))?.modelPath)

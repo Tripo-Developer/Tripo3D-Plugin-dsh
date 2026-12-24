@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import { isRegionalVerificationUrl } from '../plugin/workspace.js'
 
 const preset = 'tripo-3d-creator'
 const settingsEntry = 'tripo-3d'
@@ -7,6 +8,7 @@ const templates = { character: 'creatorCharacterDraft', prop: 'creatorPropDraft'
 
 const accountWatchers = new Set()
 let accountEpoch = 0
+let accountFetchSeq = 0
 let sharedAccountApi
 
 export function notifyTripoAccountChanged() {
@@ -38,10 +40,21 @@ function unwrapRemoteReply(reply) {
   return reply
 }
 
+function openExternalVerificationUrl(url, region) {
+  if (!isRegionalVerificationUrl(url, region)) return false
+  try {
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer')
+      return true
+    }
+  } catch {}
+  return false
+}
+
 export function useTripoAccount(explicitAccountApi, preferredRegion, enabled = true) {
   const epoch = useSyncExternalStore(subscribeAccountEpoch, () => accountEpoch)
   const accountApi = enabled ? (explicitAccountApi ?? sharedAccountApi) : null
-  const [state, setState] = useState({ loading: Boolean(accountApi), status: null })
+  const [state, setState] = useState({ loading: Boolean(accountApi), status: null, settledSeq: 0 })
   const [manualTick, setManualTick] = useState(0)
 
   const refresh = useCallback(() => {
@@ -49,20 +62,39 @@ export function useTripoAccount(explicitAccountApi, preferredRegion, enabled = t
   }, [])
 
   useEffect(() => {
+    if (!accountApi || !enabled || typeof window === 'undefined') return
+    let lastFocusRefreshAt = 0
+    const onResumeFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      const now = Date.now()
+      if (now - lastFocusRefreshAt < 1500) return
+      lastFocusRefreshAt = now
+      setManualTick(n => n + 1)
+    }
+    window.addEventListener('focus', onResumeFocus)
+    document?.addEventListener?.('visibilitychange', onResumeFocus)
+    return () => {
+      window.removeEventListener('focus', onResumeFocus)
+      document?.removeEventListener?.('visibilitychange', onResumeFocus)
+    }
+  }, [accountApi, enabled])
+
+  useEffect(() => {
     if (!accountApi || typeof accountApi.status !== 'function') {
-      setState({ loading: false, status: null })
+      setState({ loading: false, status: null, settledSeq: accountFetchSeq })
       return
     }
+    const seq = ++accountFetchSeq
     const controller = new AbortController()
     setState(prev => ({ ...prev, loading: true }))
     const region = preferredRegion === 'cn' || preferredRegion === 'ov' ? preferredRegion : undefined
     Promise.resolve(accountApi.status(region ? { region } : {}, controller.signal))
       .then(reply => {
         if (controller.signal.aborted) return
-        setState({ loading: false, status: unwrapRemoteReply(reply) })
+        setState({ loading: false, status: unwrapRemoteReply(reply), settledSeq: seq })
       })
       .catch(() => {
-        if (!controller.signal.aborted) setState(prev => ({ loading: false, status: prev.status }))
+        if (!controller.signal.aborted) setState(prev => ({ loading: false, status: prev.status, settledSeq: seq }))
       })
     return () => controller.abort()
   }, [accountApi, preferredRegion, epoch, manualTick])
@@ -72,12 +104,12 @@ export function useTripoAccount(explicitAccountApi, preferredRegion, enabled = t
     : ''
 
   useEffect(() => {
-    if (!pendingKey || !accountApi || state.status?.connected) return
+    if (!pendingKey || !accountApi) return
     const timer = setInterval(() => {
       setManualTick(n => n + 1)
-    }, 3500)
+    }, 3000)
     return () => clearInterval(timer)
-  }, [pendingKey, accountApi, state.status?.connected])
+  }, [pendingKey, accountApi])
 
   return { ...state, accountApi, refresh }
 }
@@ -95,37 +127,91 @@ function formatNumber(n) {
 }
 
 function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion, t }) {
-  const { loading, status, accountApi, refresh } = useTripoAccount(explicitAccountApi, preferredRegion)
   const [siteRegion, setSiteRegion] = useState(preferredRegion === 'cn' || preferredRegion === 'ov' ? preferredRegion : 'cn')
+  const [userSelectedRegion, setUserSelectedRegion] = useState(false)
+  const [localPending, setLocalPending] = useState(null)
   const [showKeyForm, setShowKeyForm] = useState(false)
   const [apiKey, setApiKey] = useState('')
   const [busy, setBusy] = useState('')
   const [feedback, setFeedback] = useState(null)
+  const [errorDetail, setErrorDetail] = useState('')
+  const statusQueryRegion = userSelectedRegion ? siteRegion : preferredRegion
+  const { loading, status, settledSeq, accountApi, refresh } = useTripoAccount(explicitAccountApi, statusQueryRegion)
 
   useEffect(() => {
-    if (status?.region === 'cn' || status?.region === 'ov') {
-      setSiteRegion(status.region)
-    } else if (preferredRegion === 'cn' || preferredRegion === 'ov') {
+    const serverPendingRegion = status?.pendingLogin?.region
+    if (localPending && settledSeq >= localPending.minFetchSeq && !status?.pendingLogin) {
+      setLocalPending(null)
+    }
+    if (!userSelectedRegion && (serverPendingRegion === 'cn' || serverPendingRegion === 'ov')) {
+      setSiteRegion(serverPendingRegion)
+      return
+    }
+    if (status?.connected && (status.region === 'cn' || status.region === 'ov')) {
+      if (!status.pendingLogin) {
+        setErrorDetail('')
+        if (userSelectedRegion && siteRegion === status.region && (!localPending || settledSeq >= localPending.minFetchSeq)) {
+          setUserSelectedRegion(false)
+        } else if (!userSelectedRegion) {
+          setSiteRegion(status.region)
+        }
+      }
+    } else if (!status?.connected && !userSelectedRegion && (preferredRegion === 'cn' || preferredRegion === 'ov')) {
       setSiteRegion(preferredRegion)
     }
-  }, [status?.region, preferredRegion])
+  }, [status?.connected, status?.region, status?.pendingLogin, settledSeq, localPending, preferredRegion, siteRegion, userSelectedRegion])
 
   if (!accountApi) return null
 
   const regionName = (r) => t(r === 'cn' ? 'creatorRegionCn' : 'creatorRegionOv')
-  const topUpUrl = status?.topUpUrl ?? (siteRegion === 'cn' ? 'https://developers.tripo3d.com' : 'https://developers.tripo3d.ai')
-  const pending = status?.pendingLogin
+  const activeRegionForLinks = !userSelectedRegion && status?.connected && !status?.pendingLogin && (status.region === 'cn' || status.region === 'ov')
+    ? status.region
+    : siteRegion
+  const topUpUrl = activeRegionForLinks === 'cn' ? 'https://developers.tripo3d.com' : 'https://developers.tripo3d.ai'
+  const localStillWaiting = Boolean(localPending && localPending.region === siteRegion && settledSeq < localPending.minFetchSeq)
+  const candidatePending = status?.pendingLogin?.region === siteRegion
+    ? status.pendingLogin
+    : (!status?.pendingLogin && localStillWaiting ? localPending : null)
+  const pending = (candidatePending?.status === 'waiting_for_approval'
+    && candidatePending.region === siteRegion
+    && isRegionalVerificationUrl(candidatePending.verification_url, siteRegion))
+    ? candidatePending
+    : null
+
+  const handleRegionChange = (event) => {
+    const nextRegion = event.target.value
+    setUserSelectedRegion(true)
+    setSiteRegion(nextRegion)
+    setLocalPending(null)
+    setFeedback(null)
+    setErrorDetail('')
+  }
 
   const handleBrowserSignIn = async () => {
     if (busy) return
     setBusy('signin')
+    setLocalPending(null)
     setFeedback(null)
+    setErrorDetail('')
     try {
       const loginResult = unwrapRemoteReply(await accountApi.signIn({ region: siteRegion }))
-      if (loginResult?.status === 'logged_in') setFeedback('accountSignedIn')
+      if (loginResult?.status === 'logged_in') {
+        setUserSelectedRegion(false)
+        setFeedback('accountSignedIn')
+      } else if (
+        loginResult?.status === 'waiting_for_approval'
+        && loginResult.region === siteRegion
+        && isRegionalVerificationUrl(loginResult.verification_url, siteRegion)
+      ) {
+        setLocalPending({ ...loginResult, minFetchSeq: accountFetchSeq + 1 })
+        openExternalVerificationUrl(loginResult.verification_url, siteRegion)
+      }
       notifyTripoAccountChanged()
-    } catch {
-      setFeedback('accountAuthFailed')
+    } catch (err) {
+      setLocalPending(null)
+      setFeedback('accountSignInFailed')
+      const msg = err instanceof Error && err.message && err.message !== 'Tripo account service unavailable' ? err.message : ''
+      setErrorDetail(msg)
     } finally {
       setBusy('')
     }
@@ -136,14 +222,19 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
     if (busy || !apiKey.trim()) return
     setBusy('savekey')
     setFeedback(null)
+    setErrorDetail('')
     try {
       await unwrapRemoteReply(await accountApi.saveKey({ region: siteRegion, apiKey: apiKey.trim() }))
       setApiKey('')
       setShowKeyForm(false)
+      setLocalPending(null)
+      setUserSelectedRegion(false)
       setFeedback('accountKeySaved')
       notifyTripoAccountChanged()
-    } catch {
+    } catch (err) {
       setFeedback('accountAuthFailed')
+      const msg = err instanceof Error && err.message && err.message !== 'Tripo account service unavailable' ? err.message : ''
+      setErrorDetail(msg)
     } finally {
       setBusy('')
     }
@@ -152,7 +243,9 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
   const handleSignOut = async () => {
     if (busy) return
     setBusy('signout')
+    setLocalPending(null)
     setFeedback(null)
+    setErrorDetail('')
     try {
       await unwrapRemoteReply(await accountApi.signOut({}))
       setFeedback('accountSignedOut')
@@ -189,7 +282,7 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
 
     <div className="tripo-dsh-controls tripo-dsh-animation">
       <label>{t('accountSiteRegion')}
-        <select value={siteRegion} disabled={Boolean(busy)} onChange={(event) => setSiteRegion(event.target.value)}>
+        <select value={siteRegion} disabled={Boolean(busy)} onChange={handleRegionChange}>
           <option value="cn">{t('creatorRegionCn')}</option>
           <option value="ov">{t('creatorRegionOv')}</option>
         </select>
@@ -211,7 +304,7 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
       </button>}
     </div>
 
-    {pending && pending.status === 'waiting_for_approval' && !status?.connected && <div className="tripo-dsh-device-box" role="status">
+    {pending && <div className="tripo-dsh-device-box" role="status">
       <p>{t('accountDeviceWaiting', { minutes: Math.max(1, Math.round((pending.expires_in ?? 600) / 60)) })}</p>
       <div className="tripo-dsh-controls">
         <a className="tripo-dsh-link-btn" href={pending.verification_url} target="_blank" rel="noopener noreferrer">
@@ -241,7 +334,8 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
     </form>}
 
     {feedback && <p role="status">{t(feedback)}</p>}
-    {status?.error && <p role="status">{status.error}</p>}
+    {errorDetail && <p role="status">{errorDetail}</p>}
+    {!errorDetail && status?.error && <p role="status">{status.error}</p>}
     <small className="tripo-dsh-muted">{t('accountBillingNotice')}</small>
   </section>
 }
@@ -359,11 +453,25 @@ function ConnectionCard({ phase, block, t }) {
   return <p>{t('creatorConnectionUnavailable')}</p>
 }
 
+function SignInToolCard({ phase, block, t }) {
+  useEffect(() => {
+    notifyTripoAccountChanged()
+  }, [phase, block?.isError])
+
+  if (phase !== 'result') return <p>{t('accountStartingSignIn')}</p>
+  const text = block?.content?.find(item => item.type === 'text')?.text
+  if (block?.isError) return <p>{typeof text === 'string' && text.trim() ? text : t('accountSignInFailed')}</p>
+  return <p>{typeof text === 'string' && text.trim() ? text : t('accountSignedIn')}</p>
+}
+
 export function registerCreatorClient(ctx, namespace, getAccountApi) {
   const toolSlot = 'tool.call.toolview'
   ctx.slots.inject(toolSlot, () => ctx.slots.register({
     name: toolSlot, key: 'tripo_connection', locale: namespace,
   }, ConnectionCard))
+  ctx.slots.inject(toolSlot, () => ctx.slots.register({
+    name: toolSlot, key: 'tripo_sign_in', locale: namespace,
+  }, SignInToolCard))
 
   ctx.inject(['configForms', 'uiWorkspace'], scope => {
     const form = scope.configForms.get(settingsEntry)

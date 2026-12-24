@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.3
+
+- Overseas (`ov`) browser sign-in & OS system-proxy alignment: auto-detect Windows WinINET Registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`) and macOS `scutil --proxy` settings (with loopback TCP liveness checks so closed local proxy clients never poison direct China-mainland requests) across both Host account RPCs (`tripoAccount` / `tripo_sign_in`) and `cli-shim.js` subprocesses.
+- Cross-region device-login isolation & 1-click browser launch: cancel prior pending device-code watchers when switching between `cn` and `ov`, validate regional verification hosts (`developers.tripo3d.com` vs `developers.tripo3d.ai`), open the selected site's verification URL directly on sign-in click, redeem parked `pending-login.json` grants during status checks, block sandbox-trapped `tripo login` inside `DSH_SHELL=1`, and auto-refresh Plugin Settings and Right-Sidebar account badges on window focus and tool completion.
+
 ## 0.3.2
 
 - Long-job & Windows cross-platform hardening: pass `onExpiry: 'none'` with a fused 30-minute `AbortSignal` on long `ctx.jobs` pipelines so DSH's 10-minute `maxTimeoutMs` clamp cannot prematurely terminate multi-step 3D jobs; normalize Windows drive-letter casing, 8.3 short paths, and drive-root (`D:\`) workspaces in symlink-safe GLB resolution; inject `TRIPO_DSH_HOST_CONFIG` when unprivileged Windows denies `symlinkSync` (`EPERM`) so named `--profile` lookups work without Developer Mode; and retry transient Windows Defender `EPERM`/`EACCES` locks on atomic JSON renames.
