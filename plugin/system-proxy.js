@@ -44,6 +44,80 @@ export function normalizeHttpProxyUrl(raw) {
   }
 }
 
+function isIpv4Literal(host) {
+  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)
+}
+
+/**
+ * Strictly validate user-entered proxy strings in Plugin Settings so common mistakes
+ * (`socks5://...`, `127.0.0.1` without `:port`, or bare words without host:port)
+ * return actionable error codes instead of saving broken URLs.
+ */
+export function validateManualProxyInput(raw) {
+  if (typeof raw !== 'string' || raw.length > 512) {
+    return {
+      ok: false,
+      code: 'ERR_PROXY_FORMAT',
+      message: '[ERR_PROXY_FORMAT] Proxy URL must use http:// or https:// with host:port (for example http://127.0.0.1:7897).',
+    }
+  }
+  const trimmed = raw.trim()
+  if (!trimmed) return { ok: true, normalized: '' }
+  if (/^socks(?:4a?|5h?)?:\/\//i.test(trimmed)) {
+    return {
+      ok: false,
+      code: 'ERR_PROXY_SOCKS',
+      message: '[ERR_PROXY_SOCKS] Proxy URL must use http:// or https:// (SOCKS URLs are not supported; enter your proxy HTTP/mixed port such as http://127.0.0.1:7897).',
+    }
+  }
+  if (/\s/.test(trimmed)) {
+    return {
+      ok: false,
+      code: 'ERR_PROXY_FORMAT',
+      message: '[ERR_PROXY_FORMAT] Proxy URL must use http:// or https:// without spaces (for example http://127.0.0.1:7897).',
+    }
+  }
+  const hasScheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed)
+  const authorityPart = (hasScheme ? trimmed.slice(trimmed.indexOf('://') + 3) : trimmed).replace(/\/$/, '')
+  const hostPortPart = authorityPart.includes('@') ? authorityPart.slice(authorityPart.lastIndexOf('@') + 1) : authorityPart
+  const hasExplicitRawPort = /(?:\]:\d{1,5}|^[^:]+:\d{1,5})$/.test(hostPortPart)
+  const normalized = normalizeHttpProxyUrl(trimmed)
+  if (!normalized) {
+    return {
+      ok: false,
+      code: 'ERR_PROXY_FORMAT',
+      message: '[ERR_PROXY_FORMAT] Proxy URL must use http:// or https:// (for example http://127.0.0.1:7897).',
+    }
+  }
+  let parsed
+  try {
+    parsed = new URL(normalized)
+  } catch {
+    return {
+      ok: false,
+      code: 'ERR_PROXY_FORMAT',
+      message: '[ERR_PROXY_FORMAT] Proxy URL must use http:// or https:// (for example http://127.0.0.1:7897).',
+    }
+  }
+  if (parsed.pathname !== '/' || parsed.search || parsed.hash) {
+    return {
+      ok: false,
+      code: 'ERR_PROXY_FORMAT',
+      message: '[ERR_PROXY_FORMAT] Proxy URL must contain only scheme, host, and port (for example http://127.0.0.1:7897).',
+    }
+  }
+  const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '')
+  const needsExplicitPort = !hasScheme || isLoopbackProxyHost(cleanHost) || isIpv4Literal(cleanHost) || cleanHost.includes(':') || !cleanHost.includes('.')
+  if (needsExplicitPort && !hasExplicitRawPort) {
+    return {
+      ok: false,
+      code: 'ERR_PROXY_FORMAT',
+      message: '[ERR_PROXY_FORMAT] Proxy URL must include an explicit port number (for example http://127.0.0.1:7897).',
+    }
+  }
+  return { ok: true, normalized }
+}
+
 /** Redact Basic Auth credentials inside a proxy URL before surfacing it in UI diagnostics. */
 export function redactProxyUrl(raw) {
   const normalized = normalizeHttpProxyUrl(raw)
@@ -281,9 +355,12 @@ export async function resolveEffectiveProxyInfo(baseEnv = process.env, options =
   const existingNoProxy = readFirstEnv(baseEnv, ['NO_PROXY', 'no_proxy'])
   const manualNormalized = normalizeHttpProxyUrl(options.manualProxyUrl)
   if (manualNormalized) {
+    const probe = options.probe ?? probeProxyEndpointReachable
+    const proxyReachable = Boolean(await probe(manualNormalized))
     return {
       proxySource: 'manual',
       proxyUrl: redactProxyUrl(manualNormalized),
+      proxyReachable,
       envOverlay: buildProxyEnvOverlay(
         { httpProxy: manualNormalized, httpsProxy: manualNormalized, noProxy: '' },
         existingNoProxy,

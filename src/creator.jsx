@@ -148,6 +148,11 @@ export function useTripoAccount(explicitAccountApi, preferredRegion, enabled = t
     setManualTick(n => n + 1)
   }, [])
 
+  const applyStatus = useCallback((nextStatus) => {
+    if (!nextStatus || typeof nextStatus !== 'object') return
+    setState({ loading: false, status: nextStatus, settledSeq: ++accountFetchSeq })
+  }, [])
+
   useEffect(() => {
     if (!accountApi || !enabled || typeof window === 'undefined') return
     let lastFocusRefreshAt = 0
@@ -191,14 +196,14 @@ export function useTripoAccount(explicitAccountApi, preferredRegion, enabled = t
     : ''
 
   useEffect(() => {
-    if (!pendingKey || !accountApi) return
-    const timer = setInterval(() => {
+    if (!pendingKey || !accountApi || state.loading) return
+    const timer = setTimeout(() => {
       setManualTick(n => n + 1)
     }, 3000)
-    return () => clearInterval(timer)
-  }, [pendingKey, accountApi])
+    return () => clearTimeout(timer)
+  }, [pendingKey, accountApi, state.loading, state.settledSeq])
 
-  return { ...state, accountApi, refresh }
+  return { ...state, accountApi, refresh, applyStatus }
 }
 
 export function startCreatorSession(uiWorkspace, t, template, workspaceId) {
@@ -275,6 +280,12 @@ function describeAccountDiagnostic(status, siteRegion, t) {
   if (status.errorCode === 'envOverrideNotice') {
     return { tone: 'info', text: t('accountGuideEnvOverride') }
   }
+  if (status.proxySource === 'manual' && status.proxyReachable === false && status.proxyUrl && !status.connected) {
+    return {
+      tone: 'warning',
+      text: t('accountGuideProxyPortClosed', { proxy: status.proxyUrl }),
+    }
+  }
   if (!status.connected && status.maskedKey) {
     if (status.errorCode === 'authInvalid') {
       return { tone: 'error', text: t('accountGuideKeyInvalid', { region: regionName(effectiveRegion) }) }
@@ -296,6 +307,57 @@ function describeAccountDiagnostic(status, siteRegion, t) {
   return null
 }
 
+function classifyAccountActionError(err, kind, siteRegion) {
+  const msg = String(err?.message ?? err ?? '')
+  if (kind === 'savekey') {
+    const crossMatch = /\[ERR_KEY_CROSS_REGION:(cn|ov)\]/.exec(msg)
+    if (crossMatch) {
+      return {
+        key: 'accountKeyWrongRegion',
+        tone: 'warning',
+        actualRegion: crossMatch[1],
+        selectedRegion: siteRegion,
+      }
+    }
+    if (msg.includes('[ERR_KEY_FORMAT]')) {
+      return { key: 'accountKeyFormatInvalid', tone: 'error' }
+    }
+    if (msg.includes('[ERR_KEY_NETWORK]')) {
+      return { key: 'accountKeyNetworkFailed', tone: 'warning', selectedRegion: siteRegion, openProxy: true }
+    }
+    if (msg.includes('[ERR_KEY_INVALID]')) {
+      return { key: 'accountKeyRejected', tone: 'error', selectedRegion: siteRegion }
+    }
+    return { key: 'accountAuthFailed', tone: 'error' }
+  }
+  if (kind === 'saveproxy') {
+    if (msg.includes('[ERR_PROXY_SOCKS]')) {
+      return { key: 'accountProxySocksUnsupported', tone: 'error' }
+    }
+    if (msg.includes('[ERR_PROXY_MASKED]')) {
+      return { key: 'accountProxyMaskedInvalid', tone: 'error' }
+    }
+    return { key: 'accountProxyFailed', tone: 'error' }
+  }
+  if (kind === 'signin') {
+    return { key: 'accountSignInFailed', tone: 'warning', openProxy: true }
+  }
+  return { key: 'accountAuthFailed', tone: 'error' }
+}
+
+function renderActionFeedback(feedback, regionName, t) {
+  if (!feedback) return null
+  const item = typeof feedback === 'string' ? { key: feedback, tone: 'info' } : feedback
+  const params = {}
+  if (item.actualRegion) params.actualRegion = regionName(item.actualRegion)
+  if (item.selectedRegion) params.selectedRegion = regionName(item.selectedRegion)
+  if (item.region) params.region = regionName(item.region)
+  return {
+    tone: item.tone ?? 'info',
+    text: t(item.key, Object.keys(params).length ? params : undefined),
+  }
+}
+
 function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion, t, lang, setLang }) {
   const [siteRegion, setSiteRegion] = useState(preferredRegion === 'cn' || preferredRegion === 'ov' ? preferredRegion : 'cn')
   const [userSelectedRegion, setUserSelectedRegion] = useState(false)
@@ -307,9 +369,8 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
   const [proxyInputDirty, setProxyInputDirty] = useState(false)
   const [busy, setBusy] = useState('')
   const [feedback, setFeedback] = useState(null)
-  const [errorDetail, setErrorDetail] = useState('')
   const statusQueryRegion = userSelectedRegion ? siteRegion : preferredRegion
-  const { loading, status, settledSeq, accountApi, refresh } = useTripoAccount(explicitAccountApi, statusQueryRegion)
+  const { loading, status, settledSeq, accountApi, refresh, applyStatus } = useTripoAccount(explicitAccountApi, statusQueryRegion)
 
   useEffect(() => {
     if (!proxyInputDirty) {
@@ -329,7 +390,6 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
     const statusRegion = status?.region === 'cn' || status?.region === 'ov' ? status.region : undefined
     if (status?.connected && statusRegion) {
       if (!status.pendingLogin) {
-        setErrorDetail('')
         if (userSelectedRegion && siteRegion === statusRegion && (!localPending || settledSeq >= localPending.minFetchSeq)) {
           setUserSelectedRegion(false)
         } else if (!userSelectedRegion) {
@@ -380,7 +440,6 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
     setSiteRegion(nextRegion)
     setLocalPending(null)
     setFeedback(null)
-    setErrorDetail('')
   }
 
   const handleBrowserSignIn = async () => {
@@ -388,12 +447,11 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
     setBusy('signin')
     setLocalPending(null)
     setFeedback(null)
-    setErrorDetail('')
     try {
       const loginResult = unwrapRemoteReply(await accountApi.signIn({ region: siteRegion }))
       if (loginResult?.status === 'logged_in') {
         setUserSelectedRegion(false)
-        setFeedback('accountSignedIn')
+        setFeedback({ key: 'accountSignedIn', tone: 'success' })
       } else if (
         loginResult?.status === 'waiting_for_approval'
         && loginResult.region === siteRegion
@@ -403,10 +461,11 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
         openExternalVerificationUrl(loginResult.verification_url, siteRegion)
       }
       notifyTripoAccountChanged()
-    } catch {
+    } catch (err) {
       setLocalPending(null)
-      setFeedback('accountSignInFailed')
-      setShowProxyForm(true)
+      const next = classifyAccountActionError(err, 'signin', siteRegion)
+      setFeedback(next)
+      if (next.openProxy) setShowProxyForm(true)
     } finally {
       setBusy('')
     }
@@ -417,17 +476,19 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
     if (busy || !apiKey.trim()) return
     setBusy('savekey')
     setFeedback(null)
-    setErrorDetail('')
     try {
-      await unwrapRemoteReply(await accountApi.saveKey({ region: siteRegion, apiKey: apiKey.trim() }))
+      const savedStatus = unwrapRemoteReply(await accountApi.saveKey({ region: siteRegion, apiKey: apiKey.trim() }))
+      applyStatus(savedStatus)
       setApiKey('')
       setShowKeyForm(false)
       setLocalPending(null)
       setUserSelectedRegion(false)
-      setFeedback('accountKeySaved')
+      setFeedback({ key: 'accountKeySaved', tone: 'success' })
       notifyTripoAccountChanged()
-    } catch {
-      setFeedback('accountAuthFailed')
+    } catch (err) {
+      const next = classifyAccountActionError(err, 'savekey', siteRegion)
+      setFeedback(next)
+      if (next.openProxy) setShowProxyForm(true)
     } finally {
       setBusy('')
     }
@@ -437,16 +498,21 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
     if (busy || !canSetProxy) return
     setBusy('saveproxy')
     setFeedback(null)
-    setErrorDetail('')
     try {
       const updated = unwrapRemoteReply(await accountApi.setProxy({ proxyUrl: nextProxyUrl, region: siteRegion }))
-      setProxyInput(updated?.manualProxyUrl ?? (nextProxyUrl ? nextProxyUrl.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)(?!\*{4}:\*{4}@)[^/\s@]+@/i, '$1****:****@') : ''))
+      applyStatus(updated)
+      const fallbackRedacted = nextProxyUrl
+        ? (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(nextProxyUrl) ? nextProxyUrl : `http://${nextProxyUrl}`)
+          .replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)(?!\*{4}:\*{4}@(?![^/?#\s]*@))[^/?#\s]+@/i, '$1****:****@')
+        : ''
+      setProxyInput(updated?.manualProxyUrl ?? fallbackRedacted)
       setProxyInputDirty(false)
       if (!nextProxyUrl) setShowProxyForm(false)
-      setFeedback('accountProxySaved')
+      const savedTone = updated && !updated.connected && updated.maskedKey ? 'info' : 'success'
+      setFeedback(nextProxyUrl && updated?.proxyReachable === false ? null : { key: 'accountProxySaved', tone: savedTone })
       notifyTripoAccountChanged()
-    } catch {
-      setFeedback('accountProxyFailed')
+    } catch (err) {
+      setFeedback(classifyAccountActionError(err, 'saveproxy', siteRegion))
     } finally {
       setBusy('')
     }
@@ -462,13 +528,13 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
     setBusy('signout')
     setLocalPending(null)
     setFeedback(null)
-    setErrorDetail('')
     try {
-      await unwrapRemoteReply(await accountApi.signOut({}))
-      setFeedback('accountSignedOut')
+      const clearedStatus = unwrapRemoteReply(await accountApi.signOut({}))
+      applyStatus(clearedStatus)
+      setFeedback({ key: 'accountSignedOut', tone: 'info' })
       notifyTripoAccountChanged()
-    } catch {
-      setFeedback('accountAuthFailed')
+    } catch (err) {
+      setFeedback(classifyAccountActionError(err, 'signout', siteRegion))
     } finally {
       setBusy('')
     }
@@ -599,9 +665,13 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
       </div>
     </form>}
 
-    {feedback && <p role="status">{t(feedback)}</p>}
-    {errorDetail && <p role="status">{errorDetail}</p>}
-    {!errorDetail && diagnostic && <p className="tripo-dsh-guide-box" data-tone={diagnostic.tone} role="status">
+    {(() => {
+      const renderedFeedback = renderActionFeedback(feedback, regionName, t)
+      return renderedFeedback && <p className="tripo-dsh-guide-box" data-tone={renderedFeedback.tone} role="status">
+        {renderedFeedback.text}
+      </p>
+    })()}
+    {diagnostic && <p className="tripo-dsh-guide-box" data-tone={diagnostic.tone} role="status">
       {diagnostic.text}
     </p>}
     <small className="tripo-dsh-muted">{t('accountBillingNotice')}</small>

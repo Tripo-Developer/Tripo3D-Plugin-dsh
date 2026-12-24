@@ -31,7 +31,10 @@ function redactInlineKeys(text) {
     .replace(/tsk_[A-Za-z0-9_-]+/g, (token) => (
       token.length <= 8 ? 'tsk_****' : `tsk_****${token.slice(-4)}`
     ))
-    .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)(?!\*{4}:\*{4}@)([^/\s@]+)@/gi, '$1****:****@')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, (token) => (
+      token.length <= 8 ? 'sk-****' : `sk-****${token.slice(-4)}`
+    ))
+    .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)(?!\*{4}:\*{4}@(?![^/?#\s]*@))([^/?#\s]+)@/gi, '$1****:****@')
 }
 
 /**

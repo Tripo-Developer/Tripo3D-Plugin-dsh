@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.5
+
+- Trans-Pacific polling livelock, pending-grant lifecycle & read-only `TRIPO_HOME` sandbox fix: replace fixed `3000ms` `setInterval` status polling during device-code sign-in with post-settlement `setTimeout` scheduling (preventing `>3s` international TLS handshakes from self-aborting mid-flight), apply validated `AccountStatus` mutations directly on `saveKey`/`setProxy`/`signOut`, unlink obsolete `pending-login.json` records when an API key is bound manually, and probe writability when `TRIPO_HOME` is inherited from the host environment so `workspace-write` sandboxes fall back cleanly to an isolated writable `TRIPO_HOME` instead of failing on `history.jsonl`.
+- Precision user-mistake & cross-region key diagnostics: detect when a valid China-mainland (`cn`) `tsk_` key is pasted under International (`ov`) or vice versa (`ERR_KEY_CROSS_REGION`), separate malformed keys (such as accidentally pasting a `sk-` LLM key), revoked keys (`ERR_KEY_INVALID`), and network/proxy timeouts (`ERR_KEY_NETWORK` with automatic proxy-form reveal) into distinct bilingual callout banners.
+- Strict manual proxy validation & closed-port guidance: reject `socks5://` and portless loopback/bare inputs with actionable HTTP/mixed-port guidance, guard against partial `****` password clobbering, and probe manual loopback proxy ports immediately on save so unauthenticated users are warned right away if their local proxy port is not listening.
+
 ## 0.3.4
 
 - Full-flow E2E hardening & honest tri-state account/proxy UX: eliminate the 7-15s retry/SIGTERM UI freeze on unreachable status probes (`<= 5s` fast fail with structured `networkUnreachable` vs `authInvalid` classification), preserve stored regional account state (`maskedKey`, `region`, and dropdown sync) across page reloads when offline instead of misreporting `Not connected`, and add proactive regional site & proxy guidance (`developers.tripo3d.com` vs `developers.tripo3d.ai`).

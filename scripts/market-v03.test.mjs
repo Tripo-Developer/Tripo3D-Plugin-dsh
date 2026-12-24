@@ -32,6 +32,7 @@ import {
   redactProxyUrl,
   resolveEffectiveProxyInfo,
   resolveSystemProxyEnv,
+  validateManualProxyInput,
 } from '../plugin/system-proxy.js'
 import { atomicRenameWithRetry, extractCliError, formatTripoShellCommand, longCommandTimeoutMs, runTripo, verifyWorkspaceRegularFile } from '../plugin/task.js'
 import { findTextureSource } from '../plugin/versions.js'
@@ -1364,7 +1365,90 @@ test('v0.3.4 regressions: manual proxy hosting + redaction, networkUnreachable v
   assert.equal(splitFailure.region, 'ov')
   assert.equal(splitFailure.errorCode, 'networkUnreachable')
 
-  // 4. zh.json and en.json workspace key & {placeholder} parity check
+  // 4. zh.json and en.json workspace key & {placeholder} parity check + v0.3.5 mistake-guidance checks
+  assert.equal(validateManualProxyInput('socks5://127.0.0.1:1080').code, 'ERR_PROXY_SOCKS')
+  assert.equal(validateManualProxyInput('socks5h://127.0.0.1:1080').code, 'ERR_PROXY_SOCKS')
+  assert.equal(validateManualProxyInput('127.0.0.1').code, 'ERR_PROXY_FORMAT')
+  assert.equal(validateManualProxyInput('proxy.corp.com').code, 'ERR_PROXY_FORMAT')
+  assert.equal(validateManualProxyInput('hello').code, 'ERR_PROXY_FORMAT')
+  assert.equal(validateManualProxyInput('127.0.0.1:7897').normalized, 'http://127.0.0.1:7897')
+  assert.equal(validateManualProxyInput('http://127.0.0.1:80').normalized, 'http://127.0.0.1')
+  assert.equal(validateManualProxyInput('https://[::1]:443').normalized, 'https://[::1]')
+  assert.equal(extractCliError({ error: 'bad http://u:p@ss@127.0.0.1:7897 sk-secretkey123456' }), 'bad http://****:****@127.0.0.1:7897 sk-****3456')
+  assert.throws(
+    () => statusCodec.parse({
+      connected: false,
+      topUpUrl: 'https://developers.tripo3d.ai',
+      proxySource: 'manual',
+      proxyUrl: 'http://****:****@leaked@127.0.0.1:7897',
+    }),
+    TypeError,
+  )
+  await assert.rejects(
+    saveHostTripoProxy({ proxyUrl: 'http://alice:****@127.0.0.1:7897', runner: netFailRunner }),
+    /\[ERR_PROXY_MASKED\]/,
+  )
+
+  // Read-only inherited TRIPO_HOME under workspace-write sandbox must fall back to a writable sandboxed TRIPO_HOME!
+  const roHome = join(scratch, 'ro-tripo-home')
+  const roTmp = join(scratch, 'writable-tmp')
+  await mkdir(roHome, { recursive: true, mode: 0o700 })
+  await mkdir(roTmp, { recursive: true, mode: 0o700 })
+  await writeFile(join(roHome, 'config.json'), JSON.stringify({
+    active_profile: 'default',
+    profiles: { default: { api_key: ovKey, region: 'ov' } },
+  }), { mode: 0o600 })
+  await chmod(roHome, 0o500)
+  try {
+    const fakeRawCli = join(scratch, 'print-tripo-home.mjs')
+    await writeFile(fakeRawCli, 'console.log(JSON.stringify({ tripoHome: process.env.TRIPO_HOME }))\n')
+    const { stdout: shimOut } = await execFileAsync(process.execPath, [resolve('plugin/cli-shim.js'), 'models'], {
+      env: { ...process.env, TRIPO_HOME: roHome, TMPDIR: roTmp, TRIPO_DSH_RAW_CLI: fakeRawCli },
+      encoding: 'utf8',
+    })
+    const parsedShim = JSON.parse(shimOut.trim())
+    assert.notEqual(parsedShim.tripoHome, roHome, 'cli-shim.js must relocate read-only inherited TRIPO_HOME to writable sandbox temp dir')
+    assert.ok(parsedShim.tripoHome.startsWith(roTmp))
+  } finally {
+    await chmod(roHome, 0o700).catch(() => {})
+  }
+
+  const closedLoopback = await resolveEffectiveProxyInfo({}, { manualProxyUrl: 'http://127.0.0.1:59999', probe: async () => false })
+  assert.equal(closedLoopback.proxyReachable, false)
+
+  await assert.rejects(
+    saveHostTripoApiKey({ region: 'ov', apiKey: 'sk-deepseek-mistake-123456', runner: async () => ({ exitCode: 0, data: {} }) }),
+    /\[ERR_KEY_FORMAT\]/,
+  )
+  await assert.rejects(
+    saveHostTripoApiKey({
+      region: 'ov',
+      apiKey: 'tsk_cn_cross_region_valid_key_123456',
+      runner: async (_args, _t, opts) => (
+        opts?.extraEnv?.TRIPO_REGION === 'cn'
+          ? { exitCode: 0, data: { region: 'cn', balance: 5000 } }
+          : { exitCode: 3, data: { error: 'Authentication failed', exit_code: 3 } }
+      ),
+    }),
+    /\[ERR_KEY_CROSS_REGION:cn\]/,
+  )
+  await assert.rejects(
+    saveHostTripoApiKey({
+      region: 'ov',
+      apiKey: 'tsk_invalid_everywhere_1234567890',
+      runner: async () => ({ exitCode: 3, data: { error: 'Authentication failed', exit_code: 3 } }),
+    }),
+    /\[ERR_KEY_INVALID\]/,
+  )
+  await assert.rejects(
+    saveHostTripoApiKey({
+      region: 'ov',
+      apiKey: 'tsk_ov_valid_but_proxy_dead_123456',
+      runner: async () => ({ exitCode: 7, data: { error: 'network error: fetch failed', exit_code: 7 } }),
+    }),
+    /\[ERR_KEY_NETWORK\]/,
+  )
+
   const zhWs = JSON.parse(await readFile(new URL('../plugin/locale/zh.json', import.meta.url), 'utf8')).workspace
   const enWs = JSON.parse(await readFile(new URL('../plugin/locale/en.json', import.meta.url), 'utf8')).workspace
   assert.deepEqual(Object.keys(zhWs).sort(), Object.keys(enWs).sort(), 'zh.json and en.json workspace keys must match 1:1')

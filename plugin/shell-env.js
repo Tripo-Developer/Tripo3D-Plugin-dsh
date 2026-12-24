@@ -22,6 +22,7 @@ import {
   normalizeHttpProxyUrl,
   redactProxyUrl,
   resolveEffectiveProxyInfo,
+  validateManualProxyInput,
 } from './system-proxy.js'
 import { isRegionalVerificationUrl, isTaskProfile, taskRegions } from './workspace.js'
 
@@ -143,6 +144,7 @@ function buildProxyStatusMeta(proxyInfo) {
     ...(proxyInfo.proxySource ? { proxySource: proxyInfo.proxySource } : {}),
     ...(proxyInfo.proxyUrl ? { proxyUrl: proxyInfo.proxyUrl } : {}),
     ...(proxyInfo.manualProxyUrl ? { manualProxyUrl: proxyInfo.manualProxyUrl } : {}),
+    ...(typeof proxyInfo.proxyReachable === 'boolean' ? { proxyReachable: proxyInfo.proxyReachable } : {}),
   }
 }
 
@@ -777,11 +779,11 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
     throw new Error('Invalid Tripo profile name.')
   }
   if (typeof apiKey !== 'string') {
-    throw new Error('Enter a valid Tripo API key starting with tsk_.')
+    throw new Error('[ERR_KEY_FORMAT] Enter a valid Tripo API key starting with tsk_.')
   }
   const trimmed = apiKey.trim()
   if (!/^tsk_[A-Za-z0-9_-]{12,240}$/.test(trimmed)) {
-    throw new Error('Tripo API keys must start with "tsk_" and contain no spaces.')
+    throw new Error('[ERR_KEY_FORMAT] Tripo API keys must start with "tsk_" and contain no spaces.')
   }
 
   const cliPath = bundledCli()
@@ -798,9 +800,35 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
     },
     signal,
   })
+  signal?.throwIfAborted?.()
   const data = verify?.data ?? {}
   if (verify.exitCode !== 0 || !taskRegions.includes(data.region) || !Number.isFinite(data.balance)) {
-    throw new Error(extractCliError(data, 'Authentication failed: invalid API key or wrong site region.', verify?.stderr))
+    const rawDetail = extractCliError(data, 'Authentication failed: invalid API key or wrong site region.', verify?.stderr)
+    if (isNetworkCliFailure(verify, rawDetail)) {
+      throw new Error(`[ERR_KEY_NETWORK] ${rawDetail}`)
+    }
+    if (verify.exitCode === 3) {
+      const alternateRegion = region === 'cn' ? 'ov' : 'cn'
+      const altExec = runner ?? ((args, timeoutMs, opts) => {
+        if (!cliPath) throw new Error('Bundled Tripo CLI is unavailable on this host.')
+        return runHostCli(cliPath, args, timeoutMs, { ...opts, targetRegion: alternateRegion })
+      })
+      const altVerify = await altExec(['whoami', '--json'], 10_000, {
+        background: false,
+        extraEnv: {
+          ...INTERACTIVE_PROBE_ENV,
+          TRIPO_API_KEY: trimmed,
+          TRIPO_REGION: alternateRegion,
+        },
+        signal,
+      }).catch(() => null)
+      signal?.throwIfAborted?.()
+      if (altVerify?.exitCode === 0 && altVerify?.data?.region === alternateRegion && Number.isFinite(altVerify?.data?.balance)) {
+        throw new Error(`[ERR_KEY_CROSS_REGION:${alternateRegion}] This API key belongs to Tripo "${alternateRegion}", not "${region}" (${rawDetail}).`)
+      }
+      throw new Error(`[ERR_KEY_INVALID] ${rawDetail}`)
+    }
+    throw new Error(rawDetail)
   }
 
   const savedRecord = activeSignIns.get(profile)
@@ -809,6 +837,13 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
     activeSignIns.delete(profile)
     await savedRecord.settled?.catch(() => {})
   }
+  pendingRedemptions.delete(profile)
+  try {
+    const parked = JSON.parse(await readFile(pendingGrantFilePath(), 'utf8'))
+    if ((parked?.profile || 'default') === profile) {
+      await unlink(pendingGrantFilePath()).catch(() => {})
+    }
+  } catch {}
 
   let existing = {}
   const currentPath = hostConfigPath()
@@ -859,30 +894,28 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
  * and immediately return updated account status + proxy routing metadata.
  */
 export async function saveHostTripoProxy({ proxyUrl, region, profile, runner, signal } = {}) {
-  if (typeof proxyUrl !== 'string' || proxyUrl.length > 512) {
-    throw new Error('Enter a valid HTTP(S) proxy URL (e.g. http://127.0.0.1:7897) or leave empty to auto-detect.')
+  const checked = validateManualProxyInput(proxyUrl)
+  if (!checked.ok) {
+    throw new Error(checked.message)
   }
-  const trimmed = proxyUrl.trim()
-  let normalized = ''
-  if (trimmed) {
-    const parsed = normalizeHttpProxyUrl(trimmed)
-    if (!parsed) {
-      throw new Error('Proxy URL must use http:// or https:// (for example http://127.0.0.1:7897).')
-    }
-    normalized = parsed
-  }
+  let normalized = checked.normalized
 
   let existing = {}
   const currentPath = hostConfigPath()
   try {
     existing = normalizeHostConfig(JSON.parse(await readFile(currentPath, 'utf8')))
   } catch {}
-  if (normalized && /^https?:\/\/\*{4}:\*{4}@/i.test(normalized)) {
-    const storedManual = readHostManualProxyUrl(existing)
-    if (storedManual && redactProxyUrl(storedManual) === normalized) {
-      normalized = storedManual
-    } else {
-      throw new Error('Enter the full proxy username and password instead of the masked placeholder.')
+  if (normalized) {
+    const parsed = new URL(normalized)
+    const decodedUser = decodeURIComponent(parsed.username || '')
+    const decodedPass = decodeURIComponent(parsed.password || '')
+    if (/^\*{3,}$/.test(decodedUser) || /^\*{3,}$/.test(decodedPass)) {
+      const storedManual = readHostManualProxyUrl(existing)
+      if (storedManual && redactProxyUrl(storedManual) === normalized) {
+        normalized = storedManual
+      } else {
+        throw new Error('[ERR_PROXY_MASKED] Enter the full proxy username and password instead of the masked placeholder.')
+      }
     }
   }
   const nextConfig = { ...existing }

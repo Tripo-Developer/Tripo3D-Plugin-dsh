@@ -124,12 +124,12 @@ export const accountProxySources = Object.freeze(['direct', 'system', 'env', 'ma
 
 function isRedactedDisplayProxyUrl(url) {
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return false
-  // Never allow unredacted user:pass@ credentials across the client RPC boundary.
-  if (/^https?:\/\/(?!\*{4}:\*{4}@)[^/\s@]+@/i.test(url)) return false
+  // Never allow unredacted user:pass@ credentials (including @ inside passwords) across the client RPC boundary.
+  if (/^https?:\/\/(?!\*{4}:\*{4}@(?![^/?#\s]*@))[^/?#\s]+@/i.test(url)) return false
   try {
     const candidate = url.replace(/^(https?:\/\/)\*{4}:\*{4}@/i, '$1')
     const parsed = new URL(candidate)
-    return Boolean(parsed.hostname)
+    return Boolean(parsed.hostname) && !parsed.username && !parsed.password
   } catch {
     return false
   }
@@ -150,6 +150,7 @@ const accountStatusCodec = recoveryCodec('AccountStatus', value => {
     || (value.proxySource !== undefined && !accountProxySources.includes(value.proxySource))
     || (value.proxyUrl !== undefined && !isRedactedDisplayProxyUrl(value.proxyUrl))
     || (value.manualProxyUrl !== undefined && !isRedactedDisplayProxyUrl(value.manualProxyUrl))
+    || (value.proxyReachable !== undefined && typeof value.proxyReachable !== 'boolean')
     || (value.pendingLogin !== undefined && !validatePendingLogin(value.pendingLogin))) {
     throw new TypeError('Invalid Tripo account status.')
   }

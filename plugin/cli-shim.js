@@ -32,7 +32,29 @@ if ((process.argv[2] === '--dsh-argv-b64' || process.argv[2] === '--dsh-global-b
   process.argv = [process.argv[0], process.argv[1], ...decoded]
 }
 
-function resolveHostConfigTarget() {
+function isDirectoryWritable(dir) {
+  if (typeof dir !== 'string' || !dir) return false
+  let probe
+  try {
+    const st = lstatSync(dir)
+    if (!st.isDirectory() || st.isSymbolicLink()) return false
+    probe = join(dir, `.probe-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`)
+    writeFileSync(probe, '', { flag: 'wx', mode: 0o600 })
+    unlinkSync(probe)
+    return true
+  } catch {
+    if (probe) {
+      try { unlinkSync(probe) } catch {}
+    }
+    return false
+  }
+}
+
+function resolveHostConfigTarget(inheritedTripoHome) {
+  if (typeof inheritedTripoHome === 'string' && inheritedTripoHome) {
+    const inheritedCfg = resolve(inheritedTripoHome, 'config.json')
+    if (existsSync(inheritedCfg)) return inheritedCfg
+  }
   const primary = join(homedir(), '.tripo', 'config.json')
   if (existsSync(primary)) return primary
   const dshHome = process.env.DSH_HOME
@@ -44,8 +66,9 @@ function resolveHostConfigTarget() {
 }
 
 function ensureSandboxedTripoHome() {
-  if (process.env.TRIPO_HOME) return
-  const hostConfig = resolveHostConfigTarget()
+  const inheritedTripoHome = process.env.TRIPO_HOME
+  if (inheritedTripoHome && isDirectoryWritable(inheritedTripoHome)) return
+  const hostConfig = resolveHostConfigTarget(inheritedTripoHome)
   const hasUid = typeof process.getuid === 'function'
   const uid = hasUid ? process.getuid() : null
   const uidTag = uid !== null ? String(uid) : 'user'

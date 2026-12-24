@@ -737,6 +737,7 @@ export async function apply(ctx) {
       .tripo-dsh-lang-switch .tripo-dsh-lang-btn { padding: 2px 7px; border: 0; border-radius: 999px; font-size: 11.5px; line-height: 1.35; opacity: 0.72; }
       .tripo-dsh-lang-switch .tripo-dsh-lang-btn[aria-pressed="true"] { opacity: 1; font-weight: 600; background: color-mix(in srgb, var(--dsw-alias-link, #5472ff) 16%, transparent); }
       .tripo-dsh-guide-box { margin: 8px 0; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); font-size: 12.5px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
+      .tripo-dsh-guide-box[data-tone="success"] { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2ea043) 45%, transparent); color: var(--dsw-alias-label-primary); }
       .tripo-dsh-guide-box[data-tone="warning"] { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 55%, transparent); color: var(--dsw-alias-label-primary); }
       .tripo-dsh-guide-box[data-tone="error"] { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #cf222e) 55%, transparent); color: var(--dsw-alias-label-primary); }
       .tripo-dsh-link-btn { display: inline-flex; align-items: center; padding: 5px 9px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); border-radius: 6px; color: inherit; text-decoration: none; font-size: 12.5px; }
