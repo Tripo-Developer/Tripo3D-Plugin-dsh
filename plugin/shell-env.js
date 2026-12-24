@@ -771,7 +771,7 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
  * store it atomically with `0o600` permissions (never enters model prompts).
  */
 export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile, runner, signal } = {}) {
-  const profile = rawProfile === '' || rawProfile === null || rawProfile === undefined ? 'default' : rawProfile
+  const profile = effectiveHostProfileName(rawProfile === '' || rawProfile === null ? undefined : rawProfile)
   if (!taskRegions.includes(region)) {
     throw new Error('Choose a Tripo site region: "cn" or "ov".')
   }

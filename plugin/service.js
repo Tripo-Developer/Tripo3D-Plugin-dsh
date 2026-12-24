@@ -1,11 +1,10 @@
 // Public Cordis host service (`ctx.provide('tripo', service)`) and the unified
 // `tripo` CLI passthrough tool (with native approval + `ctx.jobs` background streaming).
 import { constants as fsConstants, readFileSync } from 'node:fs'
-import { copyFile, mkdir, readFile, realpath, unlink } from 'node:fs/promises'
-import { extname } from 'node:path'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { copyFile, lstat, mkdir, readFile, realpath, unlink } from 'node:fs/promises'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { setLiveJobFullAccessSpent, startTripoCliJob } from './jobs.js'
-import { recordSessionPreviewOpen, recordSubmittedTask } from './resume.js'
+import { clearSessionPreviewOpen, recordSessionPreviewOpen, recordSubmittedTask } from './resume.js'
 import { signInOnHost, topUpUrlForRegion } from './shell-env.js'
 import { createTripoQuery, extractCliError, inspectTask, longCommandTimeoutMs, resolveTripoProfile, runTripo, verifyWorkspaceRegularFile } from './task.js'
 import { isSafeWorkspaceModelPath, isTaskId, isTaskModelPath, isTaskPreviewImagePath, isTaskProfile, previewModelExtensions, taskRegions, taskStatuses } from './workspace.js'
@@ -441,7 +440,8 @@ function deriveDefaultJobTitle(argv, explicitTitle) {
   const meaningful = positionals.find(tok => !isTaskId(tok) && !['text-to-model', 'image-to-model', 'multiview-to-model', 'texture', 'rig', 'retarget', 'decimate', 'convert'].includes(tok))
   if (meaningful) {
     const clean = meaningful.replace(/\s+/g, ' ').trim()
-    const base = /\.(?:png|jpe?g|webp|glb|fbx|obj|stl)$/i.test(clean) ? basename(clean) : clean
+    const isPathLike = isAbsolute(clean) || /^[A-Za-z]:[\\/]/.test(clean) || /\.(?:png|jpe?g|webp|glb|fbx|obj|stl)$/i.test(clean)
+    const base = isPathLike ? basename(clean.replace(/\\/g, '/')) : clean
     if (base) return base.length > 72 ? `${base.slice(0, 69)}...` : base
   }
   return undefined
@@ -490,6 +490,43 @@ function estimateOfflineAnimCredits(argv) {
   return undefined
 }
 
+async function ensureSafeWorkspaceSubdir(canonicalRoot, ...segments) {
+  let current = canonicalRoot
+  for (const seg of segments) {
+    if (typeof seg !== 'string' || !seg || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\')) {
+      return null
+    }
+    const next = join(current, seg)
+    const existing = await lstat(next).catch(() => null)
+    if (existing) {
+      if (existing.isSymbolicLink() || !existing.isDirectory()) return null
+    } else {
+      await mkdir(next).catch(err => {
+        if (err?.code !== 'EEXIST') throw err
+      })
+      const created = await lstat(next).catch(() => null)
+      if (!created || created.isSymbolicLink() || !created.isDirectory()) return null
+    }
+    const canonicalNext = await realpath(next).catch(() => null)
+    if (!canonicalNext) return null
+    const relToRoot = relative(canonicalRoot, canonicalNext)
+    if (!relToRoot || relToRoot.startsWith('..') || isAbsolute(relToRoot)) return null
+    current = canonicalNext
+  }
+  return current
+}
+
+async function copyRegularFileSafely(canonicalRoot, srcAbs, destAbs) {
+  if (destAbs === srcAbs) return true
+  const existing = await lstat(destAbs).catch(() => null)
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isFile()) return false
+    await unlink(destAbs)
+  }
+  await copyFile(srcAbs, destAbs, fsConstants.COPYFILE_EXCL)
+  return Boolean(await verifyWorkspaceRegularFile(canonicalRoot, destAbs))
+}
+
 async function resolveWorkspaceGlbPath(workspaceRoot, taskId, candidates) {
   if (!isTaskId(taskId) || typeof workspaceRoot !== 'string' || !isAbsolute(workspaceRoot)) return undefined
   let canonicalRoot
@@ -499,8 +536,9 @@ async function resolveWorkspaceGlbPath(workspaceRoot, taskId, candidates) {
     return undefined
   }
   const id8 = taskId.slice(0, 8).toLowerCase()
+  const mid8 = taskId.replace(/-/g, '').slice(8, 16).toLowerCase()
   for (const raw of candidates) {
-    if (typeof raw !== 'string' || !raw.trim() || !/\.glb$/i.test(raw)) continue
+    if (typeof raw !== 'string' || !raw.trim() || !/\.(?:glb|fbx|obj|stl)$/i.test(raw)) continue
     try {
       const candidate = isAbsolute(raw) ? resolve(raw) : resolve(canonicalRoot, raw)
       const rel = await verifyWorkspaceRegularFile(canonicalRoot, candidate)
@@ -519,24 +557,47 @@ async function resolveWorkspaceGlbPath(workspaceRoot, taskId, candidates) {
           : rawDir
         const cleanSlug = strippedDir.replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '') || 'model'
         const file = basename(verifiedAbs)
-        const bridgedDir = join(canonicalRoot, 'tripo-out', `${cleanSlug}-${id8}`)
-        const bridgedAbs = join(bridgedDir, file)
-        const bridgedRel = `tripo-out/${cleanSlug}-${id8}/${file}`
-        if (!isTaskModelPath(bridgedRel, taskId)) continue
-        await mkdir(bridgedDir, { recursive: true })
-        if (bridgedAbs !== verifiedAbs) {
-          await unlink(bridgedAbs).catch(() => {})
-          await copyFile(verifiedAbs, bridgedAbs, fsConstants.COPYFILE_EXCL)
+
+        let chosenLeaf = null
+        let bridgedDir = null
+        for (const leaf of [`${cleanSlug}-${id8}`, `${cleanSlug}-${mid8}-${id8}`]) {
+          if (!isTaskModelPath(`tripo-out/${leaf}/${file}`, taskId)) continue
+          const safeDir = await ensureSafeWorkspaceSubdir(canonicalRoot, 'tripo-out', leaf)
+          if (!safeDir) break
+          const targetMetaPath = join(safeDir, 'task.json')
+          let claimed = false
+          try {
+            await copyFile(metaPath, targetMetaPath, fsConstants.COPYFILE_EXCL)
+            claimed = Boolean(await verifyWorkspaceRegularFile(canonicalRoot, targetMetaPath))
+          } catch (err) {
+            if (err?.code !== 'EEXIST') continue
+            const targetMetaStat = await lstat(targetMetaPath).catch(() => null)
+            if (!targetMetaStat || targetMetaStat.isSymbolicLink() || !targetMetaStat.isFile()) continue
+            let existingMeta = null
+            try {
+              existingMeta = JSON.parse(await readFile(targetMetaPath, 'utf8'))
+            } catch {}
+            if (typeof existingMeta?.task_id === 'string' && existingMeta.task_id.toLowerCase() === taskId.toLowerCase()) {
+              claimed = true
+            }
+          }
+          if (!claimed) continue
+          chosenLeaf = leaf
+          bridgedDir = safeDir
+          break
         }
-        // Also bridge sibling preview image (preview.png / rendered_image.webp) so cards & studio display the rendered thumbnail
-        for (const previewName of ['preview.png', 'rendered_image.webp', 'preview.webp', 'preview.jpg']) {
+        if (!chosenLeaf || !bridgedDir) continue
+
+        const bridgedRel = `tripo-out/${chosenLeaf}/${file}`
+        const bridgedAbs = join(bridgedDir, file)
+        if (!await copyRegularFileSafely(canonicalRoot, verifiedAbs, bridgedAbs)) continue
+
+        // Also bridge sibling preview image (preview.webp / preview.png / rendered_image.webp) so cards & studio display the rendered thumbnail
+        for (const previewName of ['preview.webp', 'preview.png', 'preview.jpg', 'rendered_image.webp']) {
           const siblingPreview = join(dirname(verifiedAbs), previewName)
           if (await verifyWorkspaceRegularFile(canonicalRoot, siblingPreview)) {
             const bridgedPreview = join(bridgedDir, previewName)
-            if (bridgedPreview !== siblingPreview) {
-              await unlink(bridgedPreview).catch(() => {})
-              await copyFile(siblingPreview, bridgedPreview, fsConstants.COPYFILE_EXCL).catch(() => {})
-            }
+            await copyRegularFileSafely(canonicalRoot, siblingPreview, bridgedPreview).catch(() => {})
             break
           }
         }
@@ -559,10 +620,10 @@ async function resolveWorkspacePreviewImagePath(workspaceRoot, taskId, modelPath
   const allCandidates = [...candidates]
   if (typeof modelPath === 'string' && modelPath.includes('/')) {
     allCandidates.push(
-      `${dirname(modelPath)}/preview.png`,
-      `${dirname(modelPath)}/rendered_image.webp`,
       `${dirname(modelPath)}/preview.webp`,
+      `${dirname(modelPath)}/preview.png`,
       `${dirname(modelPath)}/preview.jpg`,
+      `${dirname(modelPath)}/rendered_image.webp`,
     )
   }
   for (const raw of allCandidates) {
@@ -574,6 +635,14 @@ async function resolveWorkspacePreviewImagePath(workspaceRoot, taskId, modelPath
     } catch {}
   }
   return undefined
+}
+
+function qualifyOutputFiles(files, outputDir) {
+  if (!Array.isArray(files)) return []
+  const dir = typeof outputDir === 'string' && outputDir.trim() ? outputDir.trim() : ''
+  return files
+    .filter(entry => typeof entry === 'string' && entry.trim())
+    .map(entry => (dir && !entry.includes('/') && !entry.includes('\\') ? join(dir, entry) : entry))
 }
 
 async function extractCompletedTaskReceipts(workspaceRoot, region, profile, data) {
@@ -602,30 +671,52 @@ async function extractCompletedTaskReceipts(workspaceRoot, region, profile, data
   if (isTaskId(data.source_task_id) && data.source_model_file) {
     await add(data.source_task_id, 'success', [data.source_model_file], [data.source_preview])
   }
+  const primaryFiles = qualifyOutputFiles(data.files, data.output_dir)
   const primaryId = collectSubmittedTaskId(data)
   if (primaryId) {
     await add(primaryId, data.status, [
       data.model_file,
       data.modelPath,
-      ...(Array.isArray(data.files) ? data.files : []),
+      ...primaryFiles,
     ], [
       data.preview,
-      ...(Array.isArray(data.files) ? data.files : []),
+      ...primaryFiles,
     ])
   }
   for (const list of [data.results, data.candidates]) {
     if (!Array.isArray(list)) continue
     for (const item of list) {
+      const itemFiles = qualifyOutputFiles(item?.files, item?.output_dir ?? data.output_dir)
       await add(item?.task_id, item?.status ?? data.status, [
         item?.model_file,
-        ...(Array.isArray(item?.files) ? item.files : []),
+        ...itemFiles,
       ], [
         item?.preview,
-        ...(Array.isArray(item?.files) ? item.files : []),
+        ...itemFiles,
       ])
     }
   }
   return out
+}
+
+function mergeCliDataWithReceipts(data, receipts, extraMeta = {}) {
+  const normalized = normalizeCliData(data)
+  if (receipts.length === 1) {
+    const [primary] = receipts
+    return {
+      ...normalized,
+      ...extraMeta,
+      taskId: primary.taskId,
+      region: primary.region,
+      status: primary.status,
+      ...(primary.modelPath ? { modelPath: primary.modelPath } : {}),
+      ...(primary.previewPath ? { previewPath: primary.previewPath } : {}),
+      ...(primary.profile ? { profile: primary.profile } : {}),
+    }
+  }
+  return receipts.length > 1
+    ? { ...normalized, ...extraMeta, receipts }
+    : { ...normalized, ...extraMeta }
 }
 
 async function requestPaidPassthroughApproval(ctx, exec, { display, estimate, estimateFromCliDryRun = false, extraChainSteps = [], model, region, balance, sandboxMode }) {
@@ -797,6 +888,53 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
     }
   }
 
+  let accountInfo
+  const ensureAccountInfo = async () => {
+    if (accountInfo && taskRegions.includes(accountInfo.region)) return accountInfo
+    const whoami = await runTripo(ctx, query, ['whoami'], activeProfile, true, { extraEnv: FAST_PREFLIGHT_WHOAMI_ENV }).catch(() => null)
+    if (whoami?.result?.exitCode === 0 && taskRegions.includes(whoami.data?.region)) {
+      accountInfo = whoami.data
+    }
+    return accountInfo
+  }
+  const resolvedReceiptProfile = (info) => (
+    info && taskRegions.includes(info.region)
+      ? resolveTripoProfile(info, info.region, activeProfile)?.profile
+      : activeProfile
+  )
+  const recordTaskState = async (taskId, status = 'queued', modelPath, progress, activeJobId, previewPath) => {
+    if (!taskId) return
+    const info = await ensureAccountInfo()
+    if (info && taskRegions.includes(info.region)) {
+      const receiptProfile = resolvedReceiptProfile(info)
+      await recordSubmittedTask(query, {
+        taskId,
+        region: info.region,
+        ...(receiptProfile ? { profile: receiptProfile } : {}),
+        ...(typeof activeJobId === 'string' && activeJobId ? { jobId: activeJobId } : {}),
+        ...(typeof exec?.callId === 'string' && exec.callId ? { callId: exec.callId } : {}),
+        status,
+        ...(typeof progress === 'number' && Number.isFinite(progress) ? { progress: Math.max(0, Math.min(100, Math.round(progress))) } : {}),
+        ...(modelPath ? { modelPath } : {}),
+        ...(previewPath ? { previewPath } : {}),
+      }, { marker: info.key, base: info.api_base_url })
+    }
+  }
+  const recordIfSubmitted = async (data, activeJobId) => {
+    if (!data || typeof data !== 'object') return []
+    if (!collectSubmittedTaskId(data) && !isTaskId(data.source_task_id) && !Array.isArray(data.results) && !Array.isArray(data.candidates)) {
+      return []
+    }
+    const info = await ensureAccountInfo()
+    if (!info || !taskRegions.includes(info.region)) return []
+    const receiptProfile = resolvedReceiptProfile(info)
+    const receipts = await extractCompletedTaskReceipts(query.root, info.region, receiptProfile, data)
+    for (const r of receipts) {
+      await recordTaskState(r.taskId, r.status, r.modelPath, r.status === 'success' ? 100 : undefined, activeJobId, r.previewPath)
+    }
+    return receipts
+  }
+
   // 1. Read-only and --dry-run commands: immediate safe execution, 0 credits spent.
   if (!kind.paid && !kind.long) {
     const { result, data } = await runTripo(ctx, query, argv, activeProfile, true)
@@ -807,14 +945,8 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
       throw new Error(extractCliError(data, `The Tripo CLI exited ${result.exitCode} for "${display}".`, result?.stderr?.text))
     }
     if (argv[0] === 'task' && argv.includes('--download') && collectSubmittedTaskId(data)) {
-      const whoami = await runTripo(ctx, query, ['whoami'], activeProfile, true, { extraEnv: FAST_PREFLIGHT_WHOAMI_ENV }).catch(() => null)
-      if (whoami?.result?.exitCode === 0 && taskRegions.includes(whoami.data?.region)) {
-        const dlProfile = resolveTripoProfile(whoami.data, whoami.data.region, activeProfile)?.profile
-        const receipts = await extractCompletedTaskReceipts(query.root, whoami.data.region, dlProfile, data)
-        for (const r of receipts) {
-          await recordSubmittedTask(query, r, { marker: whoami.data.key, base: whoami.data.api_base_url })
-        }
-      }
+      const receipts = await recordIfSubmitted(data)
+      return mergeCliDataWithReceipts(data, receipts)
     }
     return normalizeCliData(data)
   }
@@ -826,7 +958,6 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
   let estimateFromCliDryRun = false
   let resolvedModel
   let extraChainSteps = []
-  let accountInfo
   let fullAccess = false
   let fullAccessRun = null
   if (kind.paid) {
@@ -905,55 +1036,11 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
   const effectiveTitle = deriveDefaultJobTitle(argv, title)
   const inputImage = await resolveInputImageForJob(query.root, argv)
   const execArgv = kind.paid ? ['--yes', '--no-open', ...argv] : argv
-  const ensureAccountInfo = async () => {
-    if (accountInfo && taskRegions.includes(accountInfo.region)) return accountInfo
-    const whoami = await runTripo(ctx, query, ['whoami'], activeProfile, true, { extraEnv: FAST_PREFLIGHT_WHOAMI_ENV }).catch(() => null)
-    if (whoami?.result?.exitCode === 0 && taskRegions.includes(whoami.data?.region)) {
-      accountInfo = whoami.data
-    }
-    return accountInfo
-  }
-  const resolvedReceiptProfile = (info) => (
-    info && taskRegions.includes(info.region)
-      ? resolveTripoProfile(info, info.region, activeProfile)?.profile
-      : activeProfile
-  )
-  const recordTaskState = async (taskId, status = 'queued', modelPath, progress, activeJobId, previewPath) => {
-    if (!taskId) return
-    const info = await ensureAccountInfo()
-    if (info && taskRegions.includes(info.region)) {
-      const receiptProfile = resolvedReceiptProfile(info)
-      await recordSubmittedTask(query, {
-        taskId,
-        region: info.region,
-        ...(receiptProfile ? { profile: receiptProfile } : {}),
-        ...(typeof activeJobId === 'string' && activeJobId ? { jobId: activeJobId } : {}),
-        ...(typeof exec?.callId === 'string' && exec.callId ? { callId: exec.callId } : {}),
-        status,
-        ...(typeof progress === 'number' && Number.isFinite(progress) ? { progress: Math.max(0, Math.min(100, Math.round(progress))) } : {}),
-        ...(modelPath ? { modelPath } : {}),
-        ...(previewPath ? { previewPath } : {}),
-      }, { marker: info.key, base: info.api_base_url })
-    }
-  }
-  const recordIfSubmitted = async (data, activeJobId) => {
-    if (!data || typeof data !== 'object') return []
-    if (!collectSubmittedTaskId(data) && !isTaskId(data.source_task_id) && !Array.isArray(data.results) && !Array.isArray(data.candidates)) {
-      return []
-    }
-    const info = await ensureAccountInfo()
-    if (!info || !taskRegions.includes(info.region)) return []
-    const receiptProfile = resolvedReceiptProfile(info)
-    const receipts = await extractCompletedTaskReceipts(query.root, info.region, receiptProfile, data)
-    for (const r of receipts) {
-      await recordTaskState(r.taskId, r.status, r.modelPath, r.status === 'success' ? 100 : undefined, activeJobId, r.previewPath)
-    }
-    return receipts
-  }
 
   // 3. Background execution via ctx.jobs when long-running and supported by the host.
   const sessionId = query.session?.id
   if (kind.long) {
+    clearSessionPreviewOpen(sessionId)
     if (!accountInfo) await ensureAccountInfo()
     const jobId = await startTripoCliJob(ctx, query, {
       argv: execArgv,
@@ -1027,21 +1114,7 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
     ? { fullAccess: true, ...(fullAccessSpent !== undefined ? { fullAccessSpent } : {}) }
     : {}
   const receipts = await recordIfSubmitted(data)
-  const normalized = normalizeCliData(data)
-  if (receipts.length === 1) {
-    const [primary] = receipts
-    return {
-      ...normalized,
-      ...fullAccessMeta,
-      taskId: primary.taskId,
-      region: primary.region,
-      status: primary.status,
-      ...(primary.modelPath ? { modelPath: primary.modelPath } : {}),
-      ...(primary.previewPath ? { previewPath: primary.previewPath } : {}),
-      ...(primary.profile ? { profile: primary.profile } : {}),
-    }
-  }
-  return receipts.length > 1 ? { ...normalized, ...fullAccessMeta, receipts } : { ...normalized, ...fullAccessMeta }
+  return mergeCliDataWithReceipts(data, receipts, fullAccessMeta)
 }
 
 export function registerTripoInspect(ctx) {

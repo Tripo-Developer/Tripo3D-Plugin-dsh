@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
+import { listSessionTripoJobs } from './jobs.js'
 import { readTaskRecoveryEntry } from './resume.js'
 import { atomicRenameWithRetry, createTripoQuery, inspectTask, resolveTripoProfile, runTripo, tripoAccountFingerprint, verifyWorkspaceRegularFile } from './task.js'
 import {
@@ -310,6 +311,37 @@ async function identifyAccount(ctx, query, source) {
 async function refreshReceipt(ctx, query, exec, receipt, accountFingerprint) {
   const local = await checkLocalPath(query, receipt)
   if (local.modelPath || ['failed', 'cancelled', 'banned', 'expired'].includes(local.status)) return local
+  const sessionJob = listSessionTripoJobs(query.session?.id).find(job => (
+    job.taskId && job.taskId.toLowerCase() === local.taskId.toLowerCase()
+  ))
+  if (sessionJob && sessionJob.stage === 'completed' && sessionJob.status === 'success' && sessionJob.modelPath) {
+    const completedCandidate = await checkLocalPath(query, {
+      ...local,
+      status: 'success',
+      progress: 100,
+      modelPath: sessionJob.modelPath,
+      ...(sessionJob.previewPath ? { previewPath: sessionJob.previewPath } : {}),
+    })
+    if (completedCandidate.modelPath) {
+      return publicReceipt({
+        ...completedCandidate,
+        ...(local.seq !== undefined ? { seq: local.seq } : {}),
+      })
+    }
+  }
+  if (sessionJob && ['starting', 'uploading', 'queued', 'running', 'downloading'].includes(sessionJob.stage)) {
+    const livePatch = parseTaskReceipt({
+      taskId: local.taskId,
+      region: local.region,
+      ...(local.profile ? { profile: local.profile } : {}),
+      status: sessionJob.status,
+      ...(typeof sessionJob.progress === 'number' ? { progress: sessionJob.progress } : {}),
+    })
+    return publicReceipt({
+      ...(livePatch ? latestTaskReceipt(local, livePatch, true) : local),
+      ...(local.seq !== undefined ? { seq: local.seq } : {}),
+    })
+  }
   const outcome = await inspectTask(ctx, { ...local, download: true }, exec, accountFingerprint)
   if (local.status === 'success' && outcome.status === 'unknown') return { ...local, errorCode: outcome.errorCode }
   return publicReceipt({ ...outcome, ...(local.seq !== undefined ? { seq: local.seq } : {}) })

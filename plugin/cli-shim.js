@@ -188,14 +188,18 @@ if (!process.env.TRIPO_CLIENT_APP) process.env.TRIPO_CLIENT_APP = 'deepseek'
 if (!process.env.TRIPO_DISTRIBUTION_CHANNEL) process.env.TRIPO_DISTRIBUTION_CHANNEL = 'deepseek_plugin'
 
 const hostManualProxy = process.env.DSH_TRIPO_PROXY
+const hostProxyAlreadyResolved = process.env.TRIPO_DSH_PROXY_RESOLVED === '1'
 delete process.env.DSH_TRIPO_API_KEY
 delete process.env.DSH_TRIPO_KEY_SOURCE
 delete process.env.DSH_TRIPO_PROXY
+delete process.env.TRIPO_DSH_PROXY_RESOLVED
 
-const { envOverlay: detectedProxyEnv } = await resolveEffectiveProxyInfo(process.env, {
-  ...(hostManualProxy ? { manualProxyUrl: hostManualProxy } : {}),
-})
-Object.assign(process.env, detectedProxyEnv)
+if (!hostProxyAlreadyResolved) {
+  const { envOverlay: detectedProxyEnv } = await resolveEffectiveProxyInfo(process.env, {
+    ...(hostManualProxy ? { manualProxyUrl: hostManualProxy } : {}),
+  })
+  Object.assign(process.env, detectedProxyEnv)
+}
 
 function resolveRawCli() {
   if (process.env.TRIPO_DSH_RAW_CLI) return process.env.TRIPO_DSH_RAW_CLI

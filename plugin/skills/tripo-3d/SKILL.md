@@ -6,7 +6,8 @@ description: Generate a 3D model from a text prompt, a reference image, or a mes
 # Tripo 3D
 
 Generate engine-ready 3D assets with the `tripo` CLI. One command turns a prompt or
-an image into local files: a model, a `preview.png` render, and a `task.json` record.
+an image into local files: a model, a preview render (`preview` in the result JSON,
+such as `preview.webp` or `preview.png`), and a `task.json` record.
 
 Every model this skill delivers comes from Tripo. When a step cannot complete — no
 login, no answer about the region, no confirmation of the plan — stop at that step and
@@ -377,9 +378,10 @@ unknown outcome before proposing further paid work. Never replay the list.
    older task 404s, fall back to passing the local model file · `9` rate limit (retry
    with backoff).
 4. **Judge the result before moving on.** The result JSON gives `model_file` and
-   `preview`. Read `preview.png` to check the asset actually matches the request. If
-   it does not, show the user the preview and ask before re-rolling with `tripo redo`
-   (new seed) — never re-roll silently.
+   `preview` (the true-extension render file, e.g. `preview.webp` or `preview.png`).
+   Read the exact `preview` path from the result JSON to check the asset actually
+   matches the request. If it does not, show the user the preview and ask before
+   re-rolling with `tripo redo` (new seed) — never re-roll silently.
 5. **Never invent parameters.** Everything the API accepts is listed in
    [`references/capability.md`](references/capability.md); `tripo docs --topic
    commands/generate` and `tripo docs --topic commands/process` print the same tables
@@ -463,7 +465,7 @@ lists every task (`task_id`, `type`, `credits_consumed`), generation first. A si
 task has no `credits_breakdown`; its `credits_consumed` is the billed amount.
 
 `model_file` and `preview` describe the **final** chain step. After a convert
-step the native GLB and `preview.png` live on the earlier generation task —
+step the native GLB and rendered preview live on the earlier generation task —
 fetch them free with `tripo task get <source_task_id> --download` instead of
 paying for another conversion.
 
@@ -474,10 +476,13 @@ a "download". Do not render the model file as a clickable link either: chat
 UIs generally cannot preview binary meshes, so the link just looks broken when
 clicked. Instead:
 
-- show `preview.png` — images render fine;
+- show the rendered `preview` file returned in the result JSON (`preview.webp` / `preview.png`);
 - give the model's location as a plain path in backticks;
-- offer the next real action: reveal it in the file manager (`open -R <path>`
-  on macOS, `explorer /select,<path>` on Windows) or wire it into the project.
+- inside DSH, point the user to the auto-opened right-sidebar **Tripo 3D** studio
+  (or open any existing workspace `.glb`, `.fbx`, `.obj`, or `.stl` mesh there via
+  `tripo` with `args: ["view", "<path>"]`) or wire it into the project; in a
+  standalone terminal outside DSH, reveal it in the file manager (`open -R <path>`
+  on macOS, `explorer /select,<path>` on Windows).
 
 ## Reference
 

@@ -2095,3 +2095,346 @@ test('v0.3.7 regressions: single-confirmation compose prompt, 0-credit tripo vie
 
   effectCleanup?.()
 })
+
+test('v0.3.8 regressions: WebP preview.webp magic-byte naming, extension-less DSH chat image uploads, sandboxed context.json, Host tripo-out symlink block, non-GLB FBX/STL bridging, cold-agent hibernation, and task get --download receipt normalization', async (t) => {
+  const { createServer } = await import('node:http')
+  const { existsSync } = await import('node:fs')
+  const { isTaskModelPath, readPassthroughReceipts } = await import('../plugin/workspace.js')
+  const { recordSessionPreviewOpen, recordSubmittedTask } = await import('../plugin/resume.js')
+
+  const tmp = await realpath(await mkdtemp(join(tmpdir(), 'tripo-v038-test-')))
+  const ws = join(tmp, 'ws')
+  const outsideDir = join(tmp, 'outside-target')
+  const dshHome = join(tmp, 'dsh-home')
+  const tripoHomeDir = join(tmp, 'tripo-home')
+  await mkdir(ws, { recursive: true })
+  await mkdir(outsideDir, { recursive: true })
+  await mkdir(join(dshHome, 'attachments', 'v1', 'objects', 'ab'), { recursive: true })
+  await mkdir(tripoHomeDir, { recursive: true })
+
+  // Real minimal WebP header (RIFF....WEBP) + GLB header (glTF\x02\0\0\0)
+  const webpBytes = Buffer.from([
+    0x52, 0x49, 0x46, 0x46, 0x18, 0x00, 0x00, 0x00,
+    0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+    0x0c, 0x00, 0x00, 0x00, 0x30, 0x01, 0x00, 0x9d,
+    0x01, 0x2a, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+  ])
+  const glbBytes = Buffer.from('glTF\x02\x00\x00\x00\x0c\x00\x00\x00', 'binary')
+
+  // Extension-less DSH chat attachment file (`$DSH_HOME/attachments/v1/objects/ab/<64hex>`)
+  const extlessImg = join(dshHome, 'attachments', 'v1', 'objects', 'ab', 'c0ffee0123456789abcdef0123456789abcdef0123456789abcdef0123456789')
+  await writeFile(extlessImg, webpBytes)
+
+  const CLI_TASK_ID = '88776655-4433-4221-8999-aabbccddeeff'
+  let uploadedMultipartSnippet = ''
+
+  const server = createServer((req, res) => {
+    const chunks = []
+    req.on('data', c => chunks.push(c))
+    req.on('end', () => {
+      const url = req.url || ''
+      const baseUrl = `http://127.0.0.1:${server.address().port}`
+      if (url.includes('/account/balance')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ code: 0, data: { balance: 999, frozen: 0 } }))
+        return
+      }
+      if (url.includes('/files') && req.method === 'POST') {
+        uploadedMultipartSnippet = Buffer.concat(chunks).subarray(0, 512).toString('latin1')
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ code: 0, data: { image_token: 'file_tok_webp_123', file_token: 'file_tok_webp_123' } }))
+        return
+      }
+      if (url.includes('/generation/') && req.method === 'POST') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ code: 0, data: { task_id: CLI_TASK_ID } }))
+        return
+      }
+      if (url.includes(`/tasks/${CLI_TASK_ID}`)) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        // Intentionally return an extension-less rendered_image URL serving WebP bytes!
+        res.end(JSON.stringify({
+          code: 0,
+          data: {
+            task_id: CLI_TASK_ID,
+            type: 'image_to_model',
+            status: 'success',
+            progress: 100,
+            credits_consumed: 100,
+            output: {
+              pbr_model: `${baseUrl}/cdn/model.glb`,
+              rendered_image: `${baseUrl}/cdn/render-blob-no-ext`,
+            },
+          },
+        }))
+        return
+      }
+      if (url === '/cdn/model.glb') {
+        res.writeHead(200, { 'content-type': 'model/gltf-binary' })
+        res.end(glbBytes)
+        return
+      }
+      if (url === '/cdn/render-blob-no-ext') {
+        res.writeHead(200, { 'content-type': 'image/webp' })
+        res.end(webpBytes)
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+  })
+  await new Promise(resolveListen => server.listen(0, '127.0.0.1', resolveListen))
+  const apiBase = `http://127.0.0.1:${server.address().port}`
+  t.after(async () => {
+    disposeAllTripoJobs()
+    clearFullAccessSpend()
+    await new Promise(r => server.close(r))
+    await rm(tmp, { recursive: true, force: true })
+  })
+
+  // 1. Run real bundled cli-shim.js -> dist/tripo-cli.js with extension-less WebP input + extension-less WebP output URL
+  await writeFile(join(tripoHomeDir, 'config.json'), JSON.stringify({
+    active_profile: 'studio',
+    profiles: {
+      studio: {
+        api_key: 'tsk_test_v038_valid_key_1234567890',
+        region: 'cn',
+        api_base_url: apiBase,
+      },
+    },
+  }), { mode: 0o600 })
+
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [SHIM_PATH, 'make', '--yes', '--no-open', '--json', '--name', 'hero', '--model', 'tripo-p2', '-p', 'pbr=false', extlessImg],
+    {
+      cwd: ws,
+      env: {
+        ...process.env,
+        TRIPO_HOME: tripoHomeDir,
+        TRIPO_ANALYTICS_ENABLED: '0',
+        NO_PROXY: '127.0.0.1,localhost',
+      },
+    },
+  )
+  const cliResult = JSON.parse(stdout.trim().split('\n').at(-1))
+  assert.equal(cliResult.task_id, CLI_TASK_ID)
+  assert.match(uploadedMultipartSnippet, /\.webp"/, 'extension-less DSH chat WebP attachment must upload with sniffed .webp filename')
+  assert.match(uploadedMultipartSnippet, /Content-Type:\s*image\/webp/i, 'extension-less DSH chat WebP attachment must upload with image/webp MIME')
+  assert.ok(String(cliResult.preview).endsWith('preview.webp'), `expected preview.webp, got ${cliResult.preview}`)
+  assert.equal(existsSync(join(cliResult.output_dir, 'preview.webp')), true, 'preview.webp must exist with true WebP extension')
+  assert.equal(existsSync(join(cliResult.output_dir, 'rendered_image.webp')), true, 'extension-less WebP render URL must be renamed to rendered_image.webp')
+  assert.equal(existsSync(join(cliResult.output_dir, 'preview.png')), false, 'must NEVER write raw WebP bytes under fake preview.png')
+  assert.equal(existsSync(join(ws, '.tripo', 'context.json')), false, 'DSH CLI runs must NEVER pollute user Git workspace with .tripo/context.json')
+  assert.equal(JSON.parse(await readFile(join(tripoHomeDir, 'context.json'), 'utf8')).last_task_id, CLI_TASK_ID, 'last_task_id must redirect to $TRIPO_HOME/context.json')
+
+  // 2. saveHostTripoApiKey with omitted profile honors active_profile ('studio') instead of hardcoding 'default'
+  const origHome = process.env.TRIPO_HOME
+  process.env.TRIPO_HOME = tripoHomeDir
+  invalidateHostTripoCache()
+  try {
+    const savedStatus = await saveHostTripoApiKey({
+      region: 'cn',
+      apiKey: 'tsk_test_v038_updated_studio_key_987654',
+      runner: async () => ({
+        exitCode: 0,
+        data: { region: 'cn', balance: 500, frozen: 0, profile: 'studio', source: 'env:TRIPO_API_KEY' },
+      }),
+    })
+    assert.equal(savedStatus.connected, true)
+    const updatedCfg = JSON.parse(await readFile(join(tripoHomeDir, 'config.json'), 'utf8'))
+    assert.equal(updatedCfg.profiles.studio.api_key, 'tsk_test_v038_updated_studio_key_987654', 'omitted profile must target active_profile studio')
+    assert.equal(updatedCfg.profiles.default, undefined, 'must not create unintended default profile when studio is active')
+  } finally {
+    if (origHome === undefined) delete process.env.TRIPO_HOME
+    else process.env.TRIPO_HOME = origHome
+    invalidateHostTripoCache()
+  }
+
+  // 3. Host `tripo-out -> outsideDir` symlink escape block, 36-char task_id collision disambiguation, non-GLB (.fbx/.stl) bridging & `task get --download` receipt normalization
+  const TASK_A = '12345678-aaaa-4111-8111-111111111111'
+  const TASK_B = '12345678-bbbb-4222-8222-222222222222'
+  await mkdir(join(ws, 'assets', 'a', 'prop'), { recursive: true })
+  await mkdir(join(ws, 'assets', 'b', 'prop'), { recursive: true })
+  await writeFile(join(ws, 'assets', 'a', 'prop', 'model.fbx'), 'FBX-A')
+  await writeFile(join(ws, 'assets', 'a', 'prop', 'preview.webp'), webpBytes)
+  await writeFile(join(ws, 'assets', 'a', 'prop', 'task.json'), JSON.stringify({ task_id: TASK_A }))
+  await writeFile(join(ws, 'assets', 'b', 'prop', 'model.stl'), 'STL-B')
+  await writeFile(join(ws, 'assets', 'b', 'prop', 'task.json'), JSON.stringify({ task_id: TASK_B }))
+
+  // Plant malicious symlink `<ws>/tripo-out -> outsideDir`!
+  await rm(join(ws, 'tripo-out'), { recursive: true, force: true })
+  await symlink(outsideDir, join(ws, 'tripo-out'))
+
+  const tools = new Map()
+  let remoteRecovery = null
+  let resolveAgentCount = 0
+  const liveAgents = new Map()
+  const sessionObj = {
+    id: 'sess-v038',
+    seq: 1,
+    header: { id: 'sess-v038', cwd: ws },
+    isOwnSeq: () => true,
+    snapshotEvents: () => [],
+  }
+  const agentObj = { session: sessionObj }
+  liveAgents.set('sess-v038', agentObj)
+
+  const ctx = {
+    effect() {},
+    on() {},
+    provide(name, svc) {
+      if (name === 'tripoTasks') remoteRecovery = svc
+    },
+    typert: { register() {} },
+    agents: { get: (id) => liveAgents.get(id) },
+    tools: { register(def) { tools.set(def.name, def) } },
+    sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: ws }) },
+    workingDirectory: { get: () => ws },
+    shellEnv: { collect: () => ({ DSH_HOME: dshHome }) },
+    sessionController: {
+      async resolveAgent(id) {
+        resolveAgentCount += 1
+        return { agent: agentObj }
+      },
+    },
+    shell: {
+      resolve: (spec) => spec,
+      async execute(spec) {
+        const b64 = String(spec.command).match(/--dsh-argv-b64\s+([A-Za-z0-9_-]+)/)?.[1]
+        const argv = b64 ? JSON.parse(Buffer.from(b64, 'base64url').toString('utf8')) : []
+        if (argv.includes('whoami')) {
+          return {
+            async result() {
+              return {
+                exitCode: 0,
+                stdout: { text: JSON.stringify({ region: 'cn', balance: 500, key: 'tsk_xxxx...1234', api_base_url: 'https://api.tripo3d.com/v3', source: 'profile:default', profile: 'default' }) },
+                stderr: { text: '' },
+              }
+            },
+          }
+        }
+        const queriedId = argv.find(a => a === TASK_A || a === TASK_B)
+        if (queriedId === TASK_A) {
+          return {
+            async result() {
+              return {
+                exitCode: 0,
+                stdout: {
+                  text: JSON.stringify({
+                    task_id: TASK_A,
+                    status: 'success',
+                    output_dir: 'assets/a/prop',
+                    files: ['model.fbx', 'preview.webp'],
+                  }),
+                },
+                stderr: { text: '' },
+              }
+            },
+          }
+        }
+        return {
+          async result() {
+            return {
+              exitCode: 0,
+              stdout: {
+                text: JSON.stringify({
+                  task_id: TASK_B,
+                  status: 'success',
+                  output_dir: 'assets/b/prop',
+                  files: ['model.stl'],
+                }),
+              },
+              stderr: { text: '' },
+            }
+          },
+        }
+      },
+    },
+  }
+
+  registerTripoPassthrough(ctx)
+  const recovery = registerTaskRecovery(ctx)
+  registerTaskRecoveryRemote(ctx, recovery)
+  const tripoTool = tools.get('tripo')
+  const exec = { callId: 'call-v038', signal: new AbortController().signal, agent: agentObj }
+
+  // Attempt bridging while `tripo-out` is a symlink to `outsideDir` -> MUST NOT touch `outsideDir`!
+  const blockedRes = await tripoTool.execute({ args: ['task', 'get', TASK_A, '--download'] }, exec)
+  assert.equal(blockedRes.taskId, TASK_A)
+  assert.equal(blockedRes.modelPath, undefined, 'symlinked tripo-out must block bridging')
+  assert.equal(existsSync(join(outsideDir, 'prop-12345678')), false, 'Host must NEVER create directories outside workspace through a tripo-out symlink')
+
+  // Remove malicious symlink and verify concurrent `.fbx` + `.stl` bridging into a brand-new `tripo-out`
+  // (tolerating concurrent single-level `mkdir` `EEXIST`), bare `files` resolution via `output_dir`,
+  // `task get --download` normalized camelCase receipts, and colliding 8-hex prefix disambiguation!
+  await unlink(join(ws, 'tripo-out'))
+  const [resA, resB] = await Promise.all([
+    tripoTool.execute({ args: ['task', 'get', TASK_A, '--download'] }, exec),
+    tripoTool.execute({ args: ['task', 'get', TASK_B, '--download'] }, exec),
+  ])
+  assert.equal(resA.taskId, TASK_A)
+  assert.equal(resA.region, 'cn')
+  assert.equal(resA.profile, 'default')
+  assert.ok(
+    resA.modelPath === 'tripo-out/prop-12345678/model.fbx' || resA.modelPath === 'tripo-out/prop-aaaa4111-12345678/model.fbx',
+    `unexpected TASK_A bridged modelPath: ${resA.modelPath}`,
+  )
+  assert.equal(resA.previewPath, resA.modelPath.replace(/model\.fbx$/, 'preview.webp'))
+  assert.equal(isTaskModelPath(resA.modelPath, TASK_A), true)
+  const parsedCardReceipts = readPassthroughReceipts(tripoTool.output.render({}, resA))
+  assert.equal(parsedCardReceipts.length, 1, 'task get --download output must parse as a normalized PassthroughCard receipt')
+  assert.equal(parsedCardReceipts[0].modelPath, resA.modelPath)
+
+  assert.ok(
+    resB.modelPath === 'tripo-out/prop-bbbb4222-12345678/model.stl' || resB.modelPath === 'tripo-out/prop-12345678/model.stl',
+    'concurrent TASK_B bridge must succeed cleanly without EEXIST drop',
+  )
+  assert.notEqual(resA.modelPath, resB.modelPath, 'colliding 8-hex prefix tasks must disambiguate into separate folders')
+  assert.equal(isTaskModelPath(resB.modelPath, TASK_B), true)
+  assert.equal(await readFile(join(ws, ...resA.modelPath.split('/')), 'utf8'), 'FBX-A', 'TASK_A file must remain intact')
+  assert.equal(await readFile(join(ws, ...resB.modelPath.split('/')), 'utf8'), 'STL-B', 'TASK_B file must remain intact')
+
+  // 4. Cold-session hibernation (per-session storageEpoch isolation + post-restart disk fast-path) & openedPreview clearing
+  recordSessionPreviewOpen('sess-v038', 'assets/a/prop/model.fbx')
+  const liveSnap = await remoteRecovery.resume('sess-v038', exec.signal)
+  assert.equal(liveSnap.openedPreview?.previewFile, 'assets/a/prop/model.fbx')
+  assert.equal(resolveAgentCount, 0, 'live agent in ctx.agents must not call sessionController.resolveAgent')
+
+  // Wait for initial recovery controller to settle, then unload the agent (simulating DSH cold hibernation)
+  await new Promise(r => setTimeout(r, 40))
+  liveAgents.delete('sess-v038')
+  // Cross-session write in an unrelated session MUST NOT invalidate `sess-v038`'s cold snapshot!
+  recordSessionPreviewOpen('sess-other-v038', 'assets/b/prop/model.stl')
+  for (let i = 0; i < 4; i++) {
+    const coldSnap = await remoteRecovery.resume('sess-v038', exec.signal)
+    assert.equal(coldSnap.polling, false)
+    assert.ok(coldSnap.tasks.some(item => item.taskId === TASK_A))
+  }
+  assert.equal(resolveAgentCount, 0, 'cross-session activity must never invalidate another cold session snapshot or call resolveAgent')
+
+  // Simulate full DSH process restart (brand-new recovery instance with empty in-memory coldSnapshots)
+  let restartedRemote = null
+  const restartedCtx = {
+    ...ctx,
+    provide(name, svc) {
+      if (name === 'tripoTasks') restartedRemote = svc
+    },
+  }
+  registerTaskRecoveryRemote(restartedCtx, registerTaskRecovery(restartedCtx))
+  const postRestartColdSnap = await restartedRemote.resume('sess-v038', exec.signal)
+  assert.equal(postRestartColdSnap.polling, false)
+  assert.ok(postRestartColdSnap.tasks.some(item => item.taskId === TASK_A))
+  assert.equal(resolveAgentCount, 0, 'post-restart cold session with all settled disk receipts must read disk without calling resolveAgent')
+
+  // Recording a new task immediately clears stale openedPreview
+  recordSessionPreviewOpen('sess-v038', 'assets/a/prop/model.fbx')
+  await recordSubmittedTask(
+    { dshEnv: { DSH_HOME: dshHome }, session: sessionObj },
+    { taskId: TASK_A, region: 'cn', profile: 'default', status: 'running' },
+    { marker: 'tsk_xxxx...1234', base: 'https://api.tripo3d.com/v3' },
+  )
+  liveAgents.set('sess-v038', agentObj)
+  const afterNewTaskSnap = await remoteRecovery.resume('sess-v038', exec.signal)
+  assert.equal(afterNewTaskSnap.openedPreview, undefined, 'submitting/recording a new task must clear stale openedPreview')
+})

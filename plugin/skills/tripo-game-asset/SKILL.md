@@ -14,10 +14,12 @@ after the main skill's latest-version check
 on POSIX, or the PowerShell equivalent from that skill. Repeat both tags on each
 command in a pipeline; a prefix before the first command does not tag the rest. Every recipe here is a shell
 command: if this environment cannot execute shell commands, stop and tell the user
-what is blocked instead of pretending to run them. Every recipe also spends credits,
-so it goes through that skill's "Plan first, run after the user confirms" step —
-list each API call the recipe makes and its estimated cost, get a yes, run, then
-report the billed total **and** the per-task breakdown.
+what is blocked instead of pretending to run them. Every recipe also spends credits:
+inside DSH, invoke the native `tripo` tool directly so its parallel `whoami` +
+`--dry-run` preflight presents DSH's single native approval card (or runs directly
+in Full access mode); in a standalone shell outside DSH, present the plan and cost
+estimate first, get a yes, run, and in both cases report the billed total **and**
+the per-task breakdown.
 
 The point of these recipes is that assets land in the project's own directory
 structure. Always pass `-o` pointing at wherever the project keeps its art. `-o` is
@@ -97,9 +99,10 @@ tripo make "an ornate treasure chest, fantasy style" --for game-pc --model tripo
   -p pbr=false -o ./assets/models --json --yes
 ```
 
-For a set of props, generate them one at a time and check each `preview.png` before
-continuing — a bad seed early is cheaper to catch than at the end of a batch. For
-genuinely large sets use `tripo batch run manifest.yaml`, which is resumable.
+For a set of props, generate them one at a time and check each `preview` render
+(`preview.webp` / `preview.png` from the result JSON) before continuing — a bad seed
+early is cheaper to catch than at the end of a batch. For genuinely large sets use
+`tripo batch run manifest.yaml`, which is resumable.
 
 ## LOD chain from one source
 
@@ -243,4 +246,4 @@ is disabled; use `source_task_id` to fetch the source GLB when needed. Other pre
 generally put the final output at `model_file`. Do the
 integration work the user actually asked for — add the loader call, register the
 prefab, update the asset manifest — rather than stopping at "the file is generated".
-Check `preview.png` first so a wrong asset does not get wired in.
+Check the `preview` render from the result JSON first so a wrong asset does not get wired in.

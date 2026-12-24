@@ -28,10 +28,10 @@ export function isTaskProfile(value) {
 export function isTaskModelPath(path, taskId) {
   if (typeof path !== 'string' || path.trim() !== path || path.includes('..') || !isTaskId(taskId)) return false
   const id8 = taskId.slice(0, 8).toLowerCase()
-  if (path.startsWith(`tripo-task-${id8}-`) && /^tripo-task-[a-f0-9]{8}-[A-Za-z0-9]{6}\/[A-Za-z0-9_.-]+\.glb$/i.test(path)) {
+  if (path.startsWith(`tripo-task-${id8}-`) && /^tripo-task-[a-f0-9]{8}-[A-Za-z0-9]{6}\/[A-Za-z0-9_.-]+\.(?:glb|fbx|obj|stl)$/i.test(path)) {
     return true
   }
-  return new RegExp(`^tripo-out\\/[A-Za-z0-9][A-Za-z0-9_.-]*-${id8}\\/[A-Za-z0-9_.-]+\\.glb$`, 'i').test(path)
+  return new RegExp(`^tripo-out\\/[A-Za-z0-9][A-Za-z0-9_.-]*-${id8}\\/[A-Za-z0-9_.-]+\\.(?:glb|fbx|obj|stl)$`, 'i').test(path)
 }
 
 export function isTaskPreviewImagePath(path, taskId) {

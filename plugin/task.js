@@ -243,6 +243,7 @@ export async function runTripo(ctx, query, args, profile, literal = false, optio
       ...electronNodeEnv,
       TRIPO_CLIENT_APP: 'deepseek',
       TRIPO_DISTRIBUTION_CHANNEL: 'deepseek_plugin',
+      TRIPO_DSH_PROXY_RESOLVED: '1',
       ...hostProxy.envOverlay,
       ...tripoCliEnv(query.dshEnv, profile),
       ...(options?.extraEnv && typeof options.extraEnv === 'object' ? options.extraEnv : {}),
@@ -389,9 +390,9 @@ async function downloadModel(ctx, query, receipt) {
           return failure('invalidOutput', 'Tripo returned a different task or status during download. Query the original task again.')
         }
         const path = Array.isArray(cliRun.data.files)
-          ? cliRun.data.files.find(file => typeof file === 'string' && /\.glb$/i.test(file))
+          ? cliRun.data.files.find(file => typeof file === 'string' && /\.(?:glb|fbx|obj|stl)$/i.test(file))
           : undefined
-        if (!path) return failure('invalidOutput', 'The task did not produce a GLB file. Check the task output format in Tripo.')
+        if (!path) return failure('invalidOutput', 'The task did not produce a supported 3D mesh (.glb, .fbx, .obj, or .stl). Check the task output format in Tripo.')
         const model = resolve(canonicalRoot, path)
         const modelPath = `${directoryName}/${basename(model)}`
         const verifiedRel = await verifyWorkspaceRegularFile(canonicalRoot, model)

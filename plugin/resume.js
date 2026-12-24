@@ -24,15 +24,34 @@ function recoveryDirectory(dshEnv, sessionId) {
   return join(home, 'tripo-task-recovery-v1', owner)
 }
 
-let storageEpoch = 0
 let previewOpenSeq = 0
+const PREVIEW_OPEN_TTL_MS = 15_000
 const receiptWriteQueues = new Map()
 const openedPreviewBySession = new Map()
 const maxTrackedPreviewSessions = 64
+const sessionStorageEpochs = new Map()
+const maxSessionEpochs = 256
+
+function getSessionStorageEpoch(sessionId) {
+  return (typeof sessionId === 'string' && sessionStorageEpochs.get(sessionId)) || 0
+}
+
+function bumpSessionStorageEpoch(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return 0
+  const next = getSessionStorageEpoch(sessionId) + 1
+  sessionStorageEpochs.delete(sessionId)
+  sessionStorageEpochs.set(sessionId, next)
+  while (sessionStorageEpochs.size > maxSessionEpochs) {
+    const oldest = sessionStorageEpochs.keys().next().value
+    if (oldest === undefined) break
+    sessionStorageEpochs.delete(oldest)
+  }
+  return next
+}
 
 export function recordSessionPreviewOpen(sessionId, previewFile) {
   if (typeof sessionId !== 'string' || !sessionId || !isSafeWorkspaceModelPath(previewFile)) return null
-  const entry = { previewFile, nonce: ++previewOpenSeq }
+  const entry = { previewFile, nonce: ++previewOpenSeq, openedAt: Date.now() }
   openedPreviewBySession.delete(sessionId)
   openedPreviewBySession.set(sessionId, entry)
   while (openedPreviewBySession.size > maxTrackedPreviewSessions) {
@@ -40,8 +59,14 @@ export function recordSessionPreviewOpen(sessionId, previewFile) {
     if (oldest === undefined) break
     openedPreviewBySession.delete(oldest)
   }
-  storageEpoch += 1
-  return entry
+  bumpSessionStorageEpoch(sessionId)
+  return { previewFile: entry.previewFile, nonce: entry.nonce }
+}
+
+export function clearSessionPreviewOpen(sessionId) {
+  if (typeof sessionId === 'string' && openedPreviewBySession.delete(sessionId)) {
+    bumpSessionStorageEpoch(sessionId)
+  }
 }
 
 function recoveryReceipt({ taskId, region, profile, jobId, callId, status, progress, modelPath, previewPath, errorCode, seq }) {
@@ -77,8 +102,10 @@ async function saveReceipt(path, receipt, accountFingerprint) {
 export async function recordSubmittedTask(query, receipt, account) {
   const accountFingerprint = tripoAccountFingerprint(account?.marker, account?.base)
   if (!accountFingerprint || !parseTaskReceipt(receipt) || (!isPending(receipt) && !isTerminal(receipt))) return
-  const directory = recoveryDirectory(query.dshEnv, query.session.id)
+  const sessionId = query.session?.id
+  const directory = recoveryDirectory(query.dshEnv, sessionId)
   if (!directory) return
+  clearSessionPreviewOpen(sessionId)
   const suffix = `-${receipt.taskId.toLowerCase()}-${receipt.region}-${receipt.profile ?? 'env'}.json`
   const queueKey = `${directory}/${suffix}`
   const prevChain = receiptWriteQueues.get(queueKey) ?? Promise.resolve()
@@ -89,7 +116,7 @@ export async function recordSubmittedTask(query, receipt, account) {
       const matched = existingFiles.filter(name => name.endsWith(suffix)).sort().at(-1)
       const filename = matched ?? `${Date.now().toString(36)}${suffix}`
       await saveReceipt(join(directory, filename), receipt, accountFingerprint)
-      storageEpoch += 1
+      bumpSessionStorageEpoch(sessionId)
     } catch {
       // Keep the confirmed remote task available in the normal DSH tool receipt.
     }
@@ -159,9 +186,20 @@ function readRecoveryHistory(session, entries) {
   return [...entries.values()].sort((a, b) => b.time - a.time).slice(0, maxTasks)
 }
 
+function readFreshOpenedPreview(sessionId) {
+  if (typeof sessionId !== 'string') return undefined
+  const entry = openedPreviewBySession.get(sessionId)
+  if (!entry) return undefined
+  if (Date.now() - entry.openedAt <= PREVIEW_OPEN_TTL_MS) {
+    return { previewFile: entry.previewFile, nonce: entry.nonce }
+  }
+  openedPreviewBySession.delete(sessionId)
+  return undefined
+}
+
 function mergeLiveJobsIntoRecovery(sessionId, baseTasks, basePolling) {
   const liveJobs = listSessionTripoJobs(sessionId)
-  const openedPreview = typeof sessionId === 'string' ? openedPreviewBySession.get(sessionId) : undefined
+  const openedPreview = readFreshOpenedPreview(sessionId)
   if (liveJobs.length === 0) {
     return {
       tasks: baseTasks,
@@ -215,6 +253,19 @@ function mergeLiveJobsIntoRecovery(sessionId, baseTasks, basePolling) {
 export function registerTaskRecovery(ctx, { intervalMs = 8_000, maxAttempts = 8, maxDurationMs = 120_000 } = {}) {
   const states = new WeakMap()
   const running = new Set()
+  const coldSnapshots = new Map()
+  const maxColdSnapshots = 128
+
+  function saveColdSnapshot(sessionId, epoch, tasks, settled) {
+    if (typeof sessionId !== 'string' || !sessionId) return
+    coldSnapshots.delete(sessionId)
+    coldSnapshots.set(sessionId, { storageEpoch: epoch, tasks, settled })
+    while (coldSnapshots.size > maxColdSnapshots) {
+      const oldest = coldSnapshots.keys().next().value
+      if (oldest === undefined) break
+      coldSnapshots.delete(oldest)
+    }
+  }
 
   function start(agent) {
     const session = agent.session
@@ -224,20 +275,32 @@ export function registerTaskRecovery(ctx, { intervalMs = 8_000, maxAttempts = 8,
       state = { tasks: new Map(), tried: new Set(), cursor: -1, storageEpoch: -1 }
       states.set(session, state)
     }
-    if (!state.controller && (state.cursor !== session.seq || state.storageEpoch !== storageEpoch)) {
+    const targetEpoch = getSessionStorageEpoch(session.id)
+    if (!state.controller && (state.cursor !== session.seq || state.storageEpoch !== targetEpoch)) {
       state.cursor = session.seq
-      state.storageEpoch = storageEpoch
+      state.storageEpoch = targetEpoch
       const controller = new AbortController()
       state.controller = controller
       running.add(controller)
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(maxDurationMs)])
-      void recover(agent, state, signal).catch(() => {}).finally(() => {
+      let recoverCompleted = false
+      void recover(agent, state, signal).then(() => {
+        recoverCompleted = true
+      }).catch(() => {}).finally(() => {
         state.controller = undefined
         running.delete(controller)
+        saveColdSnapshot(
+          session.id,
+          state.storageEpoch,
+          [...state.tasks.values()],
+          recoverCompleted && !signal.aborted,
+        )
       })
     }
+    const currentTasks = [...state.tasks.values()]
     const basePolling = Boolean(state.controller) || hasActiveTripoJobs(session.id)
-    return mergeLiveJobsIntoRecovery(session.id, [...state.tasks.values()], basePolling)
+    saveColdSnapshot(session.id, state.storageEpoch, currentTasks, !basePolling && !currentTasks.some(isPending))
+    return mergeLiveJobsIntoRecovery(session.id, currentTasks, basePolling)
   }
 
   async function recover(agent, state, signal) {
@@ -281,8 +344,15 @@ export function registerTaskRecovery(ctx, { intervalMs = 8_000, maxAttempts = 8,
   ctx.effect(() => () => {
     for (const controller of running) controller.abort()
     openedPreviewBySession.clear()
+    sessionStorageEpochs.clear()
+    coldSnapshots.clear()
   })
-  return { start }
+  return {
+    start,
+    getColdSnapshot: (sessionId) => coldSnapshots.get(sessionId),
+    saveColdSnapshot,
+    currentStorageEpoch: (sessionId) => getSessionStorageEpoch(sessionId),
+  }
 }
 
 export function registerTaskRecoveryRemote(ctx, recovery) {
@@ -296,6 +366,28 @@ export function registerTaskRecoveryRemote(ctx, recovery) {
         return mergeLiveJobsIntoRecovery(sessionId, [], activeJob)
       }
       signal.throwIfAborted()
+      const hasAgentsRegistry = typeof ctx.agents?.get === 'function'
+      const liveAgent = hasAgentsRegistry ? ctx.agents.get(sessionId) : undefined
+      if (liveAgent) {
+        return liveAgent.session?.header?.origin === 'subagent'
+          ? mergeLiveJobsIntoRecovery(sessionId, [], activeJob)
+          : recovery.start(liveAgent)
+      }
+      if (hasAgentsRegistry && !activeJob) {
+        const currentEpoch = recovery.currentStorageEpoch?.(sessionId) ?? 0
+        const cached = recovery.getColdSnapshot?.(sessionId)
+        if (cached && cached.settled && cached.storageEpoch === currentEpoch) {
+          return mergeLiveJobsIntoRecovery(sessionId, cached.tasks, false)
+        }
+        const entries = await storedReceipts(directory, signal)
+        signal.throwIfAborted()
+        const values = [...entries.values()]
+        if (!values.some(entry => isPending(entry.receipt))) {
+          const diskTasks = values.sort((a, b) => b.time - a.time).slice(0, maxTasks).map(entry => entry.receipt)
+          recovery.saveColdSnapshot?.(sessionId, currentEpoch, diskTasks, true)
+          return mergeLiveJobsIntoRecovery(sessionId, diskTasks, false)
+        }
+      }
       const { agent } = await ctx.sessionController.resolveAgent(sessionId)
       signal.throwIfAborted()
       return agent ? recovery.start(agent) : mergeLiveJobsIntoRecovery(sessionId, [], activeJob)

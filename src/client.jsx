@@ -155,56 +155,80 @@ function insertDraftPrompt(inputActions, hasDraft, text) {
   return Boolean(inputActions.insertText(hasDraft ? `\n\n${text}\n\n` : text, { ...span, start: span.end }))
 }
 
-function SessionTaskRecovery({ sessionId, resume, openTask, openWorkspace, openCustomFile, useSessionStatus }) {
+function SessionTaskRecovery({ sessionId, resume, openTask, openWorkspace, openCustomFile, useSessionStatus, useSession }) {
   const { tasks, recoveryEpoch } = useSyncExternalStore(subscribe, () => workspaceFor(sessionId))
   const pending = [...tasks.values()].filter(task => ['queued', 'running'].includes(task.status)).map(taskRecoveryKey).join(',')
-  const sessionTurnKey = typeof useSessionStatus === 'function'
+  const statusTurnKey = typeof useSessionStatus === 'function'
     ? useSessionStatus(state => {
         const entry = state?.get?.(sessionId)
         if (!entry || typeof entry !== 'object') return ''
-        return `${entry.status ?? ''}:${entry.seq ?? ''}:${Boolean(entry.running)}:${Boolean(entry.busy)}`
+        return `${Boolean(entry.running)}:${entry.pendingInteraction?.key ?? ''}:${Boolean(entry.completionUnread)}`
       })
     : ''
+  const liveSessionKey = typeof useSession === 'function'
+    ? useSession(snap => {
+        if (!snap || typeof snap !== 'object') return ''
+        return `${Boolean(snap.running)}:${snap.pendingSubmissions?.length ?? 0}:${snap.openState ?? ''}`
+      })
+    : ''
+  const sessionTurnKey = `${statusTurnKey}|${liveSessionKey}`
+  const prevTurnKeyRef = useRef(null)
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
+    const turnChanged = prevTurnKeyRef.current !== null && prevTurnKeyRef.current !== sessionTurnKey
+    prevTurnKeyRef.current = sessionTurnKey
     let timer
     let failures = 0
-    let warmupLeft = recoveryEpoch > 0 ? 8 : 0
+    let warmupLeft = recoveryEpoch > 0 ? 6 : turnChanged ? 5 : 0
+    let inFlight = false
     async function refresh() {
+      if (inFlight || signal.aborted) return
+      inFlight = true
       let delay = 1000
+      let shouldReschedule = false
       try {
+        const priorState = workspaceFor(sessionId)
+        const isInitialHydrate = !priorState.recoveryChecked && !turnChanged && (priorState.recoveryEpoch ?? 0) === 0
         const reply = await resume(sessionId, signal)
         if (signal.aborted) return
         if (!reply.ok) throw new Error('Task recovery unavailable')
+        let openedFreshCustomPreview = false
         const openedPreview = reply.value.openedPreview
         if (openedPreview && isSafeWorkspaceModelPath(openedPreview.previewFile) && Number.isSafeInteger(openedPreview.nonce)) {
           const nonceKey = `${sessionId}/preview-nonce/${openedPreview.nonce}`
           if (!autoOpenedFiles.has(nonceKey)) {
             autoOpenedFiles.add(nonceKey)
+            openedFreshCustomPreview = true
             openCustomFile?.(openedPreview.previewFile)
           }
         }
         const liveJobs = Array.isArray(reply.value.jobs) ? reply.value.jobs : []
         rememberLiveJobs(sessionId, liveJobs, reply.value.polling)
+        let autoOpenedLiveJobThisPass = false
         for (const job of liveJobs) {
           const jobOpenKey = `${sessionId}/${job.jobId}`
           if (['starting', 'uploading', 'queued', 'running', 'downloading'].includes(job.stage) && !autoOpenedJobs.has(jobOpenKey)) {
             autoOpenedJobs.add(jobOpenKey)
-            if (job.taskId && job.region) {
-              openTask?.({
-                taskId: job.taskId,
-                region: job.region,
-                ...(job.profile ? { profile: job.profile } : {}),
-                status: job.status,
-                ...(typeof job.progress === 'number' ? { progress: job.progress } : {}),
-              })
-            } else {
-              openWorkspace?.()
+            if (!openedFreshCustomPreview && !autoOpenedLiveJobThisPass) {
+              autoOpenedLiveJobThisPass = true
+              if (job.taskId && job.region) {
+                openTask?.({
+                  taskId: job.taskId,
+                  region: job.region,
+                  ...(job.profile ? { profile: job.profile } : {}),
+                  status: job.status,
+                  ...(typeof job.progress === 'number' ? { progress: job.progress } : {}),
+                })
+              } else {
+                openWorkspace?.()
+              }
             }
           }
         }
         let sawTerminal = false
+        let autoOpenedPendingThisPass = false
+        let autoOpenedModelThisPass = false
         for (const receipt of reply.value.tasks) {
           const baseKey = taskRecoveryKey(receipt)
           const autoStartKey = `${sessionId}/start/${baseKey}`
@@ -213,43 +237,66 @@ function SessionTaskRecovery({ sessionId, resume, openTask, openWorkspace, openC
           const prevStatus = prevEntry?.status
           const hadModel = Boolean(prevEntry?.modelPath)
           remember(sessionId, [receipt.taskId], undefined, receipt, true)
-          if (receipt.status !== prevStatus && ['success', 'failed', 'cancelled'].includes(receipt.status)) {
+          if (!isInitialHydrate && receipt.status !== prevStatus && ['success', 'failed', 'cancelled'].includes(receipt.status)) {
             sawTerminal = true
           }
           if (['queued', 'running'].includes(receipt.status) && !autoOpenedTasks.has(autoStartKey)) {
             autoOpenedTasks.add(autoStartKey)
-            openTask?.(receipt)
+            if (!openedFreshCustomPreview && !autoOpenedPendingThisPass) {
+              autoOpenedPendingThisPass = true
+              openTask?.(receipt)
+            }
           }
           if (receipt.status === 'success' && receipt.modelPath && !hadModel && !autoOpenedTasks.has(autoModelKey)) {
             autoOpenedTasks.add(autoModelKey)
-            openTask?.(receipt)
+            if (!isInitialHydrate && !openedFreshCustomPreview && !autoOpenedModelThisPass) {
+              autoOpenedModelThisPass = true
+              openTask?.(receipt)
+            }
           }
         }
         if (sawTerminal) notifyTripoAccountChanged()
         failures = 0
-        if (!reply.value.polling) {
-          if (warmupLeft > 0) {
-            warmupLeft -= 1
-            delay = 1000
-          } else if (typeof document !== 'undefined' && document.visibilityState !== 'hidden') {
-            // Fast 1s turns in DSH auto-collapse their tool trace without mounting PassthroughCard;
-            // keep a gentle visible-tab sync so `tripo view` and Full-access jobs always auto-open Studio.
-            delay = 2000
-          } else {
-            return
-          }
-        } else {
+        const visible = typeof document === 'undefined' || document.visibilityState !== 'hidden'
+        if (reply.value.polling) {
           warmupLeft = 0
           delay = 1000
+          shouldReschedule = visible
+        } else if (warmupLeft > 0 && visible) {
+          warmupLeft -= 1
+          delay = 1000
+          shouldReschedule = true
         }
       } catch {
-        if (signal.aborted || ++failures > 2) return
-        delay = 2000
+        if (!signal.aborted && ++failures <= 2) {
+          delay = 2000
+          shouldReschedule = true
+        }
+      } finally {
+        inFlight = false
       }
-      timer = setTimeout(refresh, delay)
+      if (shouldReschedule && !signal.aborted) {
+        clearTimeout(timer)
+        timer = setTimeout(refresh, delay)
+      }
+    }
+    const onVisibilityChange = () => {
+      if (signal.aborted || typeof document === 'undefined' || document.visibilityState === 'hidden') return
+      clearTimeout(timer)
+      warmupLeft = Math.max(warmupLeft, 2)
+      void refresh()
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
     }
     void refresh()
-    return () => { controller.abort(); clearTimeout(timer) }
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
   }, [sessionId, resume, openTask, openWorkspace, openCustomFile, pending, recoveryEpoch, sessionTurnKey])
   return null
 }
@@ -747,16 +794,6 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
       setCustomFileError(true)
     }
   }
-  const workspaceTurnKey = typeof useSessionStatus === 'function'
-    ? useSessionStatus(state => {
-        const entry = state?.get?.(sessionId)
-        if (!entry || typeof entry !== 'object') return ''
-        return `${entry.status ?? ''}:${entry.seq ?? ''}:${Boolean(entry.running)}:${Boolean(entry.busy)}`
-      })
-    : ''
-  useEffect(() => {
-    if (workspaceTurnKey) pokeRecovery(sessionId)
-  }, [sessionId, workspaceTurnKey])
   useEffect(() => {
     if (!textureApi) return
     const controller = new AbortController()
@@ -804,6 +841,7 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
           }}>{isDemoTaskId(id) ? t(id) : id}{repeated && ` · ${entry.region} · ${entry.profile ?? t('defaultProfile')}`}</button>
         })}
       </div>
+      {activeStartingJob && <LiveGenerationStage job={activeStartingJob} readFile={readFile} t={t} />}
       {task ? <AssetWorkspace key={`${sessionId}/${selectedKey}`} task={task} liveJob={matchedLiveJob} jobs={jobs} sessionId={sessionId} tab={tab} textureApi={textureApi} submitQuote={submitQuote}
         readFile={readFile} t={t} inputActions={inputActions} useInput={useInput} /> : <>
         <strong>{t(taskId)}</strong>
@@ -941,8 +979,11 @@ function PassthroughCard({ block, phase, callId: directCallId, sessionId, openTa
   const jobId = parsed?.jobId ?? parsed?.job_id
   const resolvedCallId = directCallId ?? block?.call?.callId ?? block?.toolCallId
   const pokedKeyRef = useRef('')
+  const mountedPreparingRef = useRef(phase !== 'result')
+  if (phase !== 'result') mountedPreparingRef.current = true
   const { tasks, jobsById, jobsByCallId, polling, recoveryChecked } = useSyncExternalStore(subscribe, () => workspaceFor(sessionId))
   const liveJob = (jobId && jobsById?.get(jobId)) || (resolvedCallId && jobsByCallId?.get(resolvedCallId)) || null
+  const activeLiveJob = Boolean(liveJob && ['starting', 'uploading', 'queued', 'running', 'downloading'].includes(liveJob.stage))
   const recoveredByJobOrCall = !liveJob && (jobId || resolvedCallId)
     ? [...tasks.values()].find(item => (jobId && item.jobId === jobId) || (resolvedCallId && item.callId === resolvedCallId))
     : null
@@ -962,34 +1003,38 @@ function PassthroughCard({ block, phase, callId: directCallId, sessionId, openTa
 
   useEffect(() => {
     if (phase === 'result' && openedFile) {
-      const fileOpenKey = `${sessionId}/file/${seq ?? resolvedCallId ?? openedFile}`
-      if (!autoOpenedFiles.has(fileOpenKey)) {
-        autoOpenedFiles.add(fileOpenKey)
-        openCustomFile?.(openedFile)
+      if (mountedPreparingRef.current) {
+        const fileOpenKey = `${sessionId}/file/${seq ?? resolvedCallId ?? openedFile}`
+        if (!autoOpenedFiles.has(fileOpenKey)) {
+          autoOpenedFiles.add(fileOpenKey)
+          openCustomFile?.(openedFile)
+        }
       }
       return
     }
     if (phase !== 'result' || jobStarted) {
-      const pokeKey = `${phase}:${jobId ?? ''}:${resolvedCallId ?? ''}`
-      if (pokedKeyRef.current !== pokeKey) {
-        pokedKeyRef.current = pokeKey
-        pokeRecovery(sessionId)
+      if (phase !== 'result' || mountedPreparingRef.current || activeLiveJob) {
+        const pokeKey = `${phase}:${jobId ?? ''}:${resolvedCallId ?? ''}`
+        if (pokedKeyRef.current !== pokeKey) {
+          pokedKeyRef.current = pokeKey
+          pokeRecovery(sessionId)
+        }
+        if (phase === 'result' && (mountedPreparingRef.current || activeLiveJob)) notifyTripoAccountChanged()
       }
-      if (phase === 'result') notifyTripoAccountChanged()
       return
     }
-    notifyTripoAccountChanged()
+    if (mountedPreparingRef.current) notifyTripoAccountChanged()
     for (const receipt of readPassthroughReceipts(content)) {
       const baseKey = taskRecoveryKey(receipt)
       const autoModelKey = `${sessionId}/model/${baseKey}`
       const hadModel = Boolean(workspaceFor(sessionId).tasks.get(baseKey)?.modelPath)
       remember(sessionId, [receipt.taskId], undefined, { ...receipt, seq })
-      if (receipt.status === 'success' && receipt.modelPath && !hadModel && !autoOpenedTasks.has(autoModelKey)) {
+      if (mountedPreparingRef.current && receipt.status === 'success' && receipt.modelPath && !hadModel && !autoOpenedTasks.has(autoModelKey)) {
         autoOpenedTasks.add(autoModelKey)
         openTask?.({ ...receipt, seq })
       }
     }
-  }, [phase, jobStarted, openedFile, content, seq, resolvedCallId, sessionId, openTask, openCustomFile])
+  }, [phase, jobStarted, activeLiveJob, openedFile, content, seq, resolvedCallId, sessionId, openTask, openCustomFile])
 
   if (phase !== 'result') {
     return <section className="tripo-dsh-result tripo-dsh-job-card" role="status">

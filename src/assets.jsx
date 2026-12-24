@@ -144,7 +144,7 @@ function AssetPage({ catalog, events, getResume, openAsset, create, t: dshT }) {
     <ul className="tripo-dsh-asset-list">
       {assets.map(asset => <li key={`${asset.sessionId}/${taskRecoveryKey(asset)}`} className="tripo-dsh-result tripo-dsh-task">
         <span><strong>{title(byId[asset.sessionId] ?? { id: asset.sessionId })}</strong><br />
-          <small>{asset.taskId} · {asset.region}{asset.profile && ` · ${asset.profile}`} · GLB</small></span>
+          <small>{asset.taskId} · {asset.region}{asset.profile && ` · ${asset.profile}`} · {(asset.modelPath?.split('.').pop() || 'glb').toUpperCase()}</small></span>
         <button type="button" onClick={() => {
           setOpenFailed(false)
           openAsset(asset, () => setOpenFailed(true))

@@ -72,6 +72,210 @@ const tripoCliEmbedPlugin = {
       if (patched === raw) throw new Error('Failed to inject fast non-TTY progress seam into tripo-cli spinner.js')
       return { contents: patched, loader: 'js' }
     })
+    b.onLoad({ filter: /[/\\]dist[/\\]core[/\\]download\.js$/ }, async (args) => {
+      const raw = await readFile(args.path, 'utf8')
+      const helpers = [
+        "const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);",
+        'async function __dshSniffFileImageExt(filePath) {',
+        '    let fh;',
+        '    try {',
+        "        const { open } = await import('node:fs/promises');",
+        "        fh = await open(filePath, 'r');",
+        '        const buf = Buffer.alloc(16);',
+        '        const { bytesRead } = await fh.read(buf, 0, 16, 0);',
+        "        if (bytesRead >= 12 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) return '.webp';",
+        "        if (bytesRead >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return '.png';",
+        "        if (bytesRead >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg';",
+        "        if (bytesRead >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return '.bmp';",
+        "        if (bytesRead >= 4 && ((buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) || (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a))) return '.tiff';",
+        '    } catch {} finally {',
+        '        await fh?.close?.().catch(() => {});',
+        '    }',
+        '    return null;',
+        '}',
+        'function __dshSameImageExt(a, b) {',
+        "    const norm = (e) => (e === '.jpeg' ? '.jpg' : e === '.tif' ? '.tiff' : e);",
+        '    return norm(a) === norm(b);',
+        '}',
+      ].join('\n')
+      const oldLoopHead = [
+        '            const name = fileNameFor(field, url);',
+        '            const dest = join(outputDir, name);',
+        '            options.onFile?.(name);',
+        '            await downloadOne(url, dest);',
+        '            files.push(dest);',
+        '            const ext = extname(name).toLowerCase();',
+      ].join('\n')
+      const newLoopHead = [
+        '            let name = fileNameFor(field, url);',
+        '            let dest = join(outputDir, name);',
+        '            options.onFile?.(name);',
+        '            await downloadOne(url, dest);',
+        '            let ext = extname(name).toLowerCase();',
+        '            if (IMAGE_EXTS.has(ext) || /image|preview|render/i.test(field)) {',
+        '                const trueExt = await __dshSniffFileImageExt(dest);',
+        '                if (trueExt && !__dshSameImageExt(ext, trueExt)) {',
+        "                    const { rename } = await import('node:fs/promises');",
+        '                    const stem = ext ? name.slice(0, -ext.length) : name;',
+        '                    const fixedName = `${stem}${trueExt}`;',
+        '                    const fixedDest = join(outputDir, fixedName);',
+        '                    try { await rename(dest, fixedDest); name = fixedName; dest = fixedDest; ext = trueExt; } catch {}',
+        '                }',
+        '            }',
+        '            files.push(dest);',
+      ].join('\n')
+      const oldPreviewCopy = [
+        '        // Normalize the preview name so agents can rely on preview.png existing.',
+        "        if (preview && basename(preview) !== 'preview.png') {",
+        "            const { copyFile } = await import('node:fs/promises');",
+        "            const canonical = join(outputDir, 'preview.png');",
+        '            try {',
+        '                await copyFile(preview, canonical);',
+        '                files.push(canonical);',
+        '                preview = canonical;',
+        '            }',
+        '            catch { }',
+        '        }',
+      ].join('\n')
+      const newPreviewCopy = [
+        '        if (preview) {',
+        "            const truePreviewExt = (await __dshSniffFileImageExt(preview)) || extname(preview).toLowerCase() || '.png';",
+        "            const canonicalName = `preview${truePreviewExt === '.jpeg' ? '.jpg' : truePreviewExt}`;",
+        '            if (basename(preview) !== canonicalName) {',
+        "                const { copyFile } = await import('node:fs/promises');",
+        '                const canonical = join(outputDir, canonicalName);',
+        '                try {',
+        '                    await copyFile(preview, canonical);',
+        '                    files.push(canonical);',
+        '                    preview = canonical;',
+        '                }',
+        '                catch { }',
+        '            }',
+        '        }',
+      ].join('\n')
+      const p1 = raw.replace("const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);", helpers)
+      const p2 = p1.replace(oldLoopHead, newLoopHead)
+      const p3 = p2.replace(oldPreviewCopy, newPreviewCopy)
+      if (p1 === raw || p2 === p1 || p3 === p2) {
+        throw new Error('Failed to inject magic-byte preview extension fix into tripo-cli download.js')
+      }
+      return { contents: p3, loader: 'js' }
+    })
+    b.onLoad({ filter: /[/\\]dist[/\\]util[/\\]input-detect\.js$/ }, async (args) => {
+      const raw = await readFile(args.path, 'utf8')
+      const sniffSync = [
+        "import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';",
+        'function __dshSniffAssetExtSync(filePath) {',
+        '    let fd;',
+        '    try {',
+        "        fd = openSync(filePath, 'r');",
+        '        const buf = Buffer.alloc(16);',
+        '        const n = readSync(fd, buf, 0, 16, 0);',
+        "        if (n >= 12 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) return '.webp';",
+        "        if (n >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return '.png';",
+        "        if (n >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg';",
+        "        if (n >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return '.bmp';",
+        "        if (n >= 4 && ((buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) || (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a))) return '.tiff';",
+        "        if (n >= 4 && buf[0] === 0x67 && buf[1] === 0x6c && buf[2] === 0x54 && buf[3] === 0x46) return '.glb';",
+        '    } catch {} finally {',
+        '        if (fd !== undefined) { try { closeSync(fd); } catch {} }',
+        '    }',
+        '    return null;',
+        '}',
+      ].join('\n')
+      const p1 = raw.replace("import { existsSync, statSync } from 'node:fs';", sniffSync)
+      const p2 = p1.replace(
+        '        const ext = extname(value).toLowerCase();',
+        "        const rawExt = extname(value).toLowerCase();\n        const ext = rawExt || __dshSniffAssetExtSync(value) || '';",
+      )
+      if (p1 === raw || p2 === p1) {
+        throw new Error('Failed to inject extension-less DSH attachment sniffing into tripo-cli input-detect.js')
+      }
+      return { contents: p2, loader: 'js' }
+    })
+    b.onLoad({ filter: /[/\\]dist[/\\]core[/\\]upload\.js$/ }, async (args) => {
+      const raw = await readFile(args.path, 'utf8')
+      const sniffAsync = [
+        "import { open, readFile, stat } from 'node:fs/promises';",
+        'async function __dshSniffAssetExt(filePath) {',
+        '    let fh;',
+        '    try {',
+        "        fh = await open(filePath, 'r');",
+        '        const buf = Buffer.alloc(16);',
+        '        const { bytesRead: n } = await fh.read(buf, 0, 16, 0);',
+        "        if (n >= 12 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) return '.webp';",
+        "        if (n >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) return '.png';",
+        "        if (n >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return '.jpg';",
+        "        if (n >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) return '.bmp';",
+        "        if (n >= 4 && ((buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) || (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a))) return '.tiff';",
+        "        if (n >= 4 && buf[0] === 0x67 && buf[1] === 0x6c && buf[2] === 0x54 && buf[3] === 0x46) return '.glb';",
+        '    } catch {} finally {',
+        '        await fh?.close?.().catch(() => {});',
+        '    }',
+        '    return null;',
+        '}',
+      ].join('\n')
+      const p1 = raw.replace("import { readFile, stat } from 'node:fs/promises';", sniffAsync)
+      const p2 = p1.replace(
+        '    const ext = extname(filePath).toLowerCase();',
+        [
+          '    const rawExt = extname(filePath).toLowerCase();',
+          '    const sniffed = (!rawExt || IMAGE_EXTS.has(rawExt)) ? await __dshSniffAssetExt(filePath) : null;',
+          "    const ext = rawExt ? (IMAGE_EXTS.has(rawExt) && sniffed && IMAGE_EXTS.has(sniffed) ? sniffed : rawExt) : (sniffed || '');",
+        ].join('\n'),
+      )
+      const p3 = p2.replace(
+        '    const { file_token } = await client.uploadFile(basename(filePath), blob);',
+        [
+          '    const rawBase = basename(filePath);',
+          '    const rawBaseExt = extname(rawBase).toLowerCase();',
+          '    const uploadName = rawBaseExt ? (rawBaseExt === ext ? rawBase : `${rawBase.slice(0, -rawBaseExt.length)}${ext}`) : `${rawBase}${ext}`;',
+          '    const { file_token } = await client.uploadFile(uploadName, blob);',
+        ].join('\n'),
+      )
+      if (p1 === raw || p2 === p1 || p3 === p2) {
+        throw new Error('Failed to inject extension-less DSH attachment upload support into tripo-cli upload.js')
+      }
+      return { contents: p3, loader: 'js' }
+    })
+    b.onLoad({ filter: /[/\\]dist[/\\]config[/\\]context\.js$/ }, async (args) => {
+      const raw = await readFile(args.path, 'utf8')
+      const p1 = raw.replace(
+        "import { dirname, join } from 'node:path';",
+        "import { dirname, join } from 'node:path';\nimport { tripoHome } from './config.js';",
+      )
+      const p2 = p1.replace(
+        'export function findContextFile(from = process.cwd()) {',
+        "export function findContextFile(from = process.cwd()) {\n    if (process.env.TRIPO_CLIENT_APP === 'deepseek') {\n        const dshCtx = join(tripoHome(), 'context.json');\n        if (existsSync(dshCtx)) return dshCtx;\n    }",
+      )
+      const p3 = p2.replace(
+        'export function updateContext(patch, cwd = process.cwd()) {',
+        [
+          'export function updateContext(patch, cwd = process.cwd()) {',
+          "    if (process.env.TRIPO_CLIENT_APP === 'deepseek') {",
+          "        const file = join(tripoHome(), 'context.json');",
+          '        let current = {};',
+          "        try { if (existsSync(file)) current = JSON.parse(readFileSync(file, 'utf8')); } catch {}",
+          '        mkdirSync(dirname(file), { recursive: true });',
+          "        writeFileSync(file, JSON.stringify({ ...current, ...patch }, null, 2) + '\\n');",
+          '        return;',
+          '    }',
+        ].join('\n'),
+      )
+      if (p1 === raw || p2 === p1 || p3 === p2) {
+        throw new Error('Failed to inject sandboxed context.json redirection into tripo-cli context.js')
+      }
+      return { contents: p3, loader: 'js' }
+    })
+    b.onLoad({ filter: /[/\\]dist[/\\]util[/\\]notify\.js$/ }, async (args) => {
+      const raw = await readFile(args.path, 'utf8')
+      const patched = raw.replace(
+        'export function notifyDone(title, message) {',
+        "export function notifyDone(title, message) {\n    if (process.env.TRIPO_CLIENT_APP === 'deepseek') return;",
+      )
+      if (patched === raw) throw new Error('Failed to inject DSH sandbox guard into tripo-cli notify.js')
+      return { contents: patched, loader: 'js' }
+    })
     b.onLoad({ filter: /[/\\]dist[/\\]version\.js$/ }, () => ({
       contents: `export function cliVersion() { return ${JSON.stringify(tripoCliPkg.version)}; }\n`,
       loader: 'js',

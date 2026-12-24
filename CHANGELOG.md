@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.8
+
+- DSH runtime boundary & asset format parity: sniff magic bytes during bundled `tripo-cli` artifact downloads so WebP renders are saved as `preview.webp` (eliminating `IMAGE_TYPE_MISMATCH` in DSH `read_image`), sniff extension-less DSH chat image/GLB attachments (`$DSH_HOME/attachments/v1/objects/...`) across input detection and multipart uploads, redirect `.tripo/context.json` into `$TRIPO_HOME/context.json` (keeping user Git repositories clean), suppress desktop `osascript`/`notify-send` popups inside DSH sandboxes, and support `.fbx`, `.obj`, and `.stl` task outputs (including `--for game-mobile`, `--for game-pc`, and `--for print`) across workspace bridging, studio auto-open, and `tripo_task` downloads.
+- Host sandbox & cold-session lifecycle hardening: verify `tripo-out` and bridged subdirectories step-by-step against symlinks and 36-char `task_id` collisions before any Host `mkdir`/`copyFile` in `-o <subdir>` bridging, replace continuous `2000ms` idle session polling with turn-transition and `visibilitychange` bounded sync (serving cached snapshots on unloaded cold DSH sessions without waking `resolveAgent`), expire `openedPreview` after a `15s` live window and guard historical collapsed card expansions from hijacking the 3D studio, merge normalized task receipts onto `tripo task get --download`, deduplicate right-sidebar version refreshes against active background `ctx.jobs` pollers, skip redundant `scutil`/`reg.exe` system-proxy probes in `cli-shim.js` subprocesses, and align `saveHostTripoApiKey` with the active CLI profile.
+
 ## 0.3.7
 
 - Single native confirmation & streamlined starter workflows: update `tripo:compose`, the `Tripo 3D Creator` persona, bundled skills, and all 6 starter workflow draft prompts so clear creation requests invoke the native `tripo` tool directly (letting its parallel `whoami` + `--dry-run` preflight and single native DSH approval card—or Full access direct mode—replace redundant prose pre-questions and extra tool turns).
