@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4
+
+- Full-flow E2E hardening & honest tri-state account/proxy UX: eliminate the 7-15s retry/SIGTERM UI freeze on unreachable status probes (`<= 5s` fast fail with structured `networkUnreachable` vs `authInvalid` classification), preserve stored regional account state (`maskedKey`, `region`, and dropdown sync) across page reloads when offline instead of misreporting `Not connected`, and add proactive regional site & proxy guidance (`developers.tripo3d.com` vs `developers.tripo3d.ai`).
+- Manual HTTP(S) proxy configuration & Host-to-sandbox proxy propagation: add one-click local HTTP(S) proxy override (`tripoAccount.setProxy`, for browser-only SwitchyOmega, PAC-only, or pure TUN setups), propagate Host-resolved proxy env into sandboxed `runTripo()` / `ctx.shellEnv`, fall back to direct routing on China-mainland (`cn`) endpoints when an auto-detected system proxy fails, and add a real-time Chinese/English UI language toggle across Plugin Settings, Asset Library, and Right-Sidebar Studio.
+
 ## 0.3.3
 
 - Overseas (`ov`) browser sign-in & OS system-proxy alignment: auto-detect Windows WinINET Registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`) and macOS `scutil --proxy` settings (with loopback TCP liveness checks so closed local proxy clients never poison direct China-mainland requests) across both Host account RPCs (`tripoAccount` / `tripo_sign_in`) and `cli-shim.js` subprocesses.

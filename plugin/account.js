@@ -6,6 +6,7 @@
 import {
   inspectHostTripoAccount,
   saveHostTripoApiKey,
+  saveHostTripoProxy,
   signInOnHost,
   signOutHostTripoAccount,
 } from './shell-env.js'
@@ -45,6 +46,17 @@ export function registerAccountRemote(ctx, config, options = {}) {
       return await saveHostTripoApiKey({
         region: input?.region,
         apiKey: input?.apiKey,
+        profile: input?.profile,
+        runner: options.runner,
+        signal,
+      })
+    },
+    async setProxy(input, signal) {
+      signal?.throwIfAborted?.()
+      const region = preferredRegionFromConfig(config, input?.region)
+      return await saveHostTripoProxy({
+        proxyUrl: input?.proxyUrl,
+        region,
         profile: input?.profile,
         runner: options.runner,
         signal,

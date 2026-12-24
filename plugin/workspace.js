@@ -114,6 +114,27 @@ function validatePendingLogin(value) {
   return value
 }
 
+export const accountErrorCodes = Object.freeze([
+  'authInvalid',
+  'networkUnreachable',
+  'verificationFailed',
+  'envOverrideNotice',
+])
+export const accountProxySources = Object.freeze(['direct', 'system', 'env', 'manual'])
+
+function isRedactedDisplayProxyUrl(url) {
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return false
+  // Never allow unredacted user:pass@ credentials across the client RPC boundary.
+  if (/^https?:\/\/(?!\*{4}:\*{4}@)[^/\s@]+@/i.test(url)) return false
+  try {
+    const candidate = url.replace(/^(https?:\/\/)\*{4}:\*{4}@/i, '$1')
+    const parsed = new URL(candidate)
+    return Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
 const accountStatusCodec = recoveryCodec('AccountStatus', value => {
   if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.connected !== 'boolean'
     || (value.region !== undefined && !taskRegions.includes(value.region))
@@ -125,6 +146,10 @@ const accountStatusCodec = recoveryCodec('AccountStatus', value => {
     || (value.frozen !== undefined && !Number.isFinite(value.frozen))
     || typeof value.topUpUrl !== 'string' || !value.topUpUrl.startsWith('https://')
     || (value.error !== undefined && typeof value.error !== 'string')
+    || (value.errorCode !== undefined && !accountErrorCodes.includes(value.errorCode))
+    || (value.proxySource !== undefined && !accountProxySources.includes(value.proxySource))
+    || (value.proxyUrl !== undefined && !isRedactedDisplayProxyUrl(value.proxyUrl))
+    || (value.manualProxyUrl !== undefined && !isRedactedDisplayProxyUrl(value.manualProxyUrl))
     || (value.pendingLogin !== undefined && !validatePendingLogin(value.pendingLogin))) {
     throw new TypeError('Invalid Tripo account status.')
   }
@@ -166,6 +191,15 @@ export const accountEndpoints = [
       || typeof value.apiKey !== 'string' || !value.apiKey.trim()
       || (value.profile !== undefined && !isTaskProfile(value.profile))) {
       throw new TypeError('Choose a Tripo site region and enter a valid tsk_ API key.')
+    }
+    return value
+  }), accountStatusCodec),
+  accountEndpoint('setProxy', recoveryCodec('AccountSetProxyInput', value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)
+      || typeof value.proxyUrl !== 'string' || value.proxyUrl.length > 512
+      || (value.region !== undefined && !taskRegions.includes(value.region))
+      || (value.profile !== undefined && !isTaskProfile(value.profile))) {
+      throw new TypeError('Enter an HTTP(S) proxy URL (e.g. http://127.0.0.1:7897) or leave empty to auto-detect.')
     }
     return value
   }), accountStatusCodec),

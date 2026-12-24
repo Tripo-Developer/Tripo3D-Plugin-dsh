@@ -16,15 +16,21 @@ import {
   invalidateHostTripoCache,
   maskTripoApiKey,
   readHostTripoCredentials,
+  readHostManualProxyUrl,
+  registerTripoShellEnv,
   saveHostTripoApiKey,
+  saveHostTripoProxy,
   signInOnHost,
   signOutHostTripoAccount,
+  tripoCliEnv,
 } from '../plugin/shell-env.js'
 import {
   invalidateSystemProxyCache,
   parseMacScutilProxy,
   parseWindowsRegistryProxy,
   probeProxyEndpointReachable,
+  redactProxyUrl,
+  resolveEffectiveProxyInfo,
   resolveSystemProxyEnv,
 } from '../plugin/system-proxy.js'
 import { atomicRenameWithRetry, extractCliError, formatTripoShellCommand, longCommandTimeoutMs, runTripo, verifyWorkspaceRegularFile } from '../plugin/task.js'
@@ -1218,4 +1224,152 @@ test('v0.3.3 regressions: OS system-proxy detection + dead-loopback guard, cn->o
     }),
     (err) => err.code === 2 && /tripo_sign_in/.test(err.stdout || err.stderr),
   )
+})
+
+test('v0.3.4 regressions: manual proxy hosting + redaction, networkUnreachable vs authInvalid classification, locale parity, and fast probe env', async (t) => {
+  const scratch = await mkdtemp(join(tmpdir(), 'tripo-v034-e2e-'))
+  const origTripoHome = process.env.TRIPO_HOME
+  const origApiKey = process.env.TRIPO_API_KEY
+  const origRegion = process.env.TRIPO_REGION
+  const origHttpsProxy = process.env.HTTPS_PROXY
+  const origHttpProxy = process.env.HTTP_PROXY
+  process.env.TRIPO_HOME = scratch
+  delete process.env.TRIPO_API_KEY
+  delete process.env.TRIPO_REGION
+  delete process.env.HTTPS_PROXY
+  delete process.env.HTTP_PROXY
+  invalidateHostTripoCache()
+  invalidateSystemProxyCache()
+
+  t.after(async () => {
+    disposeHostSignIns()
+    if (origTripoHome === undefined) delete process.env.TRIPO_HOME
+    else process.env.TRIPO_HOME = origTripoHome
+    if (origApiKey === undefined) delete process.env.TRIPO_API_KEY
+    else process.env.TRIPO_API_KEY = origApiKey
+    if (origRegion === undefined) delete process.env.TRIPO_REGION
+    else process.env.TRIPO_REGION = origRegion
+    if (origHttpsProxy === undefined) delete process.env.HTTPS_PROXY
+    else process.env.HTTPS_PROXY = origHttpsProxy
+    if (origHttpProxy === undefined) delete process.env.HTTP_PROXY
+    else process.env.HTTP_PROXY = origHttpProxy
+    invalidateHostTripoCache()
+    invalidateSystemProxyCache()
+    await rm(scratch, { recursive: true, force: true })
+  })
+
+  // 1. Proxy URL Basic Auth redaction & AccountStatus RPC codec secret guard
+  assert.equal(redactProxyUrl('http://127.0.0.1:7897/'), 'http://127.0.0.1:7897')
+  assert.equal(redactProxyUrl('http://user:s3cr3t=@127.0.0.1:7897'), 'http://****:****@127.0.0.1:7897')
+  const infoManual = await resolveEffectiveProxyInfo({}, { manualProxyUrl: 'http://user:pass@127.0.0.1:7897' })
+  assert.equal(infoManual.proxySource, 'manual')
+  assert.equal(infoManual.proxyUrl, 'http://****:****@127.0.0.1:7897')
+  assert.match(infoManual.envOverlay.HTTPS_PROXY, /^http:\/\/user:pass@127\.0\.0\.1:7897$/)
+
+  const statusCodec = accountEndpoints[0].result.create()
+  assert.throws(
+    () => statusCodec.parse({
+      connected: false,
+      topUpUrl: 'https://developers.tripo3d.ai',
+      proxySource: 'manual',
+      proxyUrl: 'http://user:unredacted@127.0.0.1:7897',
+    }),
+    TypeError,
+  )
+
+  // 2. Manual proxy save/clear (`saveHostTripoProxy`) persists 0600, propagates to shellEnv/tripoCliEnv, and rejects invalid schemes
+  await assert.rejects(
+    saveHostTripoProxy({ proxyUrl: 'socks5://127.0.0.1:1080', runner: async () => ({ exitCode: 0, data: {} }) }),
+    /http:\/\/ or https:\/\//,
+  )
+  const ovKey = 'tsk_ov_saved_key_alpha987654321'
+  await writeFile(join(scratch, 'config.json'), JSON.stringify({
+    active_profile: 'default',
+    profiles: { default: { api_key: ovKey, region: 'ov' } },
+  }), { mode: 0o600 })
+  invalidateHostTripoCache()
+
+  let sawFastProbeEnv = false
+  const netFailRunner = async (_args, _t, opts) => {
+    if (opts?.extraEnv?.TRIPO_DSH_HTTP_TIMEOUT_MS === '5000' && opts?.extraEnv?.TRIPO_DSH_MAX_RETRIES === '0') {
+      sawFastProbeEnv = true
+    }
+    return { exitCode: 7, data: { error: 'network error: fetch failed', exit_code: 7 } }
+  }
+  const proxySavedStatus = await saveHostTripoProxy({
+    proxyUrl: 'http://proxyuser:secret@127.0.0.1:7897',
+    region: 'ov',
+    runner: netFailRunner,
+  })
+  assert.equal(sawFastProbeEnv, true, 'interactive status probes must request <=5s fast fail with 0 retries')
+  assert.equal(proxySavedStatus.connected, false)
+  assert.equal(proxySavedStatus.region, 'ov')
+  assert.equal(proxySavedStatus.maskedKey, maskTripoApiKey(ovKey))
+  assert.equal(proxySavedStatus.errorCode, 'networkUnreachable')
+  assert.equal(proxySavedStatus.proxySource, 'manual')
+  assert.equal(proxySavedStatus.proxyUrl, 'http://****:****@127.0.0.1:7897')
+  assert.equal(proxySavedStatus.manualProxyUrl, 'http://****:****@127.0.0.1:7897')
+  assert.doesNotThrow(() => statusCodec.parse(proxySavedStatus))
+  assert.equal(readHostManualProxyUrl(), 'http://proxyuser:secret@127.0.0.1:7897')
+
+  let shellFacts
+  registerTripoShellEnv({
+    shellEnv: { register: (def) => { shellFacts = def.resolve() } },
+  }, {})
+  assert.equal(shellFacts.DSH_TRIPO_PROXY, 'http://proxyuser:secret@127.0.0.1:7897')
+  const mappedCliEnv = tripoCliEnv(shellFacts)
+  assert.equal(mappedCliEnv.HTTPS_PROXY, 'http://proxyuser:secret@127.0.0.1:7897')
+  assert.equal(mappedCliEnv.NODE_USE_ENV_PROXY, '1')
+
+  // Clear manual proxy back to auto-detect
+  // First verify re-saving the UI's masked `http://****:****@127.0.0.1:7897` preserves real stored credentials instead of clobbering them,
+  // while a masked placeholder for an unknown host is rejected.
+  const reSavedMaskedStatus = await saveHostTripoProxy({
+    proxyUrl: 'http://****:****@127.0.0.1:7897',
+    region: 'ov',
+    runner: netFailRunner,
+  })
+  assert.equal(reSavedMaskedStatus.manualProxyUrl, 'http://****:****@127.0.0.1:7897')
+  assert.equal(readHostManualProxyUrl(), 'http://proxyuser:secret@127.0.0.1:7897')
+  await assert.rejects(
+    saveHostTripoProxy({ proxyUrl: 'http://****:****@other-proxy.corp.local:8080', runner: netFailRunner }),
+    /masked placeholder/,
+  )
+  assert.equal(extractCliError({ error: 'connect failed: http://tok_only_secret@proxy.corp.local:8080 and socks5://u:p@127.0.0.1:1080' }), 'connect failed: http://****:****@proxy.corp.local:8080 and socks5://****:****@127.0.0.1:1080')
+  assert.equal(parseWindowsRegistryProxy('    ProxyEnable    REG_DWORD    0x0\r\n    AutoConfigURL    REG_SZ    http://127.0.0.1:59139/corplink.pac'), null)
+
+  const clearedProxyStatus = await saveHostTripoProxy({
+    proxyUrl: '   ',
+    region: 'ov',
+    runner: async () => ({ exitCode: 3, data: { error: 'Authentication failed', exit_code: 3 } }),
+  })
+  assert.equal(readHostManualProxyUrl(), '')
+  assert.equal(clearedProxyStatus.manualProxyUrl, undefined)
+  assert.equal(clearedProxyStatus.errorCode, 'authInvalid')
+
+  // 3. Un-hinted env TRIPO_API_KEY: cn rejects (exit 3) while ov is unreachable (exit 7) -> must report networkUnreachable on ov, NOT authInvalid!
+  await rm(join(scratch, 'config.json'), { force: true })
+  process.env.TRIPO_API_KEY = ovKey
+  invalidateHostTripoCache()
+  const splitFailure = await inspectHostTripoAccount({
+    region: 'cn',
+    runner: async (_args, _t, opts) => {
+      if (opts?.extraEnv?.TRIPO_REGION === 'cn') {
+        return { exitCode: 3, data: { error: 'Authentication failed', exit_code: 3 } }
+      }
+      return { exitCode: 7, data: { error: 'network error: cannot reach openapi.tripo3d.ai', exit_code: 7 } }
+    },
+  })
+  assert.equal(splitFailure.connected, false)
+  assert.equal(splitFailure.region, 'ov')
+  assert.equal(splitFailure.errorCode, 'networkUnreachable')
+
+  // 4. zh.json and en.json workspace key & {placeholder} parity check
+  const zhWs = JSON.parse(await readFile(new URL('../plugin/locale/zh.json', import.meta.url), 'utf8')).workspace
+  const enWs = JSON.parse(await readFile(new URL('../plugin/locale/en.json', import.meta.url), 'utf8')).workspace
+  assert.deepEqual(Object.keys(zhWs).sort(), Object.keys(enWs).sort(), 'zh.json and en.json workspace keys must match 1:1')
+  const extractPlaceholders = (s) => [...String(s).matchAll(/\{([A-Za-z0-9_]+)\}/g)].map(m => m[1]).sort()
+  for (const key of Object.keys(zhWs)) {
+    assert.deepEqual(extractPlaceholders(zhWs[key]), extractPlaceholders(enWs[key]), `placeholder mismatch on workspace.${key}`)
+  }
 })

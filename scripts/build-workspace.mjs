@@ -45,6 +45,22 @@ const tripoCliEmbedPlugin = {
       if (patched === raw) throw new Error('Failed to inject TRIPO_DSH_HOST_CONFIG seam into tripo-cli config.js')
       return { contents: patched, loader: 'js' }
     })
+    b.onLoad({ filter: /[/\\]dist[/\\]core[/\\]client\.js$/ }, async (args) => {
+      const raw = await readFile(args.path, 'utf8')
+      const patched = raw.replace(
+        /this\.timeoutMs\s*=\s*options\.timeoutMs\s*\?\?\s*60_000;\s*this\.maxRetries\s*=\s*options\.maxRetries\s*\?\?\s*3;/,
+        [
+          'const __dshTimeoutRaw = process.env.TRIPO_DSH_HTTP_TIMEOUT_MS?.trim();',
+          'const __dshRetriesRaw = process.env.TRIPO_DSH_MAX_RETRIES?.trim();',
+          'const __dshTimeout = __dshTimeoutRaw ? Number(__dshTimeoutRaw) : NaN;',
+          'const __dshRetries = __dshRetriesRaw ? Number(__dshRetriesRaw) : NaN;',
+          'this.timeoutMs = options.timeoutMs ?? (Number.isInteger(__dshTimeout) && __dshTimeout >= 500 ? __dshTimeout : 60_000);',
+          'this.maxRetries = options.maxRetries ?? (Number.isInteger(__dshRetries) && __dshRetries >= 0 ? __dshRetries : 3);',
+        ].join('\n        '),
+      )
+      if (patched === raw) throw new Error('Failed to inject TRIPO_DSH_HTTP_TIMEOUT_MS seam into tripo-cli client.js')
+      return { contents: patched, loader: 'js' }
+    })
     b.onLoad({ filter: /[/\\]dist[/\\]version\.js$/ }, () => ({
       contents: `export function cliVersion() { return ${JSON.stringify(tripoCliPkg.version)}; }\n`,
       loader: 'js',

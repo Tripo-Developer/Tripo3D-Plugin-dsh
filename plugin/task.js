@@ -6,7 +6,7 @@ import { lstat, mkdtemp, realpath, rename, rmdir } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { setTimeout as sleepMs } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { tripoCliEnv } from './shell-env.js'
+import { resolveHostTripoProxyInfo, tripoCliEnv } from './shell-env.js'
 import { isTaskId, isTaskModelPath, isTaskProfile, taskErrorCodes, taskRegions, taskStatuses, taskToolName } from './workspace.js'
 
 const SHIM_CLI_PATH = fileURLToPath(new URL('./cli-shim.js', import.meta.url))
@@ -31,7 +31,7 @@ function redactInlineKeys(text) {
     .replace(/tsk_[A-Za-z0-9_-]+/g, (token) => (
       token.length <= 8 ? 'tsk_****' : `tsk_****${token.slice(-4)}`
     ))
-    .replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1****:****@')
+    .replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)(?!\*{4}:\*{4}@)([^/\s@]+)@/gi, '$1****:****@')
 }
 
 /**
@@ -224,6 +224,10 @@ export async function runTripo(ctx, query, args, profile, literal = false, optio
   const effectiveSignal = bypassHostClamp
     ? AbortSignal.any([query.signal, AbortSignal.timeout(effectiveTimeoutMs)])
     : query.signal
+  // Resolve OS / Host proxy outside the sandbox so sandboxed shells inherit verified HTTP(S)_PROXY
+  // even when macOS Seatbelt / Linux bwrap restricts scutil or registry inspection.
+  const hostProxy = await resolveHostTripoProxyInfo(process.env)
+  query.signal.throwIfAborted()
   const spec = ctx.shell.resolve({
     command,
     signal: effectiveSignal,
@@ -236,6 +240,7 @@ export async function runTripo(ctx, query, args, profile, literal = false, optio
       ...electronNodeEnv,
       TRIPO_CLIENT_APP: 'deepseek',
       TRIPO_DISTRIBUTION_CHANNEL: 'deepseek_plugin',
+      ...hostProxy.envOverlay,
       ...tripoCliEnv(query.dshEnv, profile),
     },
     timeoutMs: effectiveTimeoutMs,

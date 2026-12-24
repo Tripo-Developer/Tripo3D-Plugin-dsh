@@ -1,8 +1,9 @@
 // Automatic OS system-proxy resolution for Desktop GUI launches (Windows WinINET
-// Registry & macOS scutil) where `HTTPS_PROXY` / `HTTP_PROXY` are absent from
-// `process.env`. Keeps explicit environment proxy settings authoritative and
-// probes loopback proxy ports before injecting them so a closed local proxy app
-// with stale OS settings never breaks direct China-mainland (`cn`) requests.
+// Registry & macOS scutil) plus optional user-configured HTTP(S) proxy override.
+// Keeps explicit overrides/environment settings authoritative, ignores conditional
+// PAC scripts (such as CorpLink/intranet-only split-tunnel PACs), and probes
+// auto-detected loopback proxy ports before injecting them so a closed local proxy
+// app never breaks direct China-mainland (`cn`) requests.
 import { execFileSync } from 'node:child_process'
 import net from 'node:net'
 import { join } from 'node:path'
@@ -40,6 +41,21 @@ export function normalizeHttpProxyUrl(raw) {
     return parsed.toString().replace(/\/$/, '')
   } catch {
     return null
+  }
+}
+
+/** Redact Basic Auth credentials inside a proxy URL before surfacing it in UI diagnostics. */
+export function redactProxyUrl(raw) {
+  const normalized = normalizeHttpProxyUrl(raw)
+  if (!normalized) return ''
+  try {
+    const parsed = new URL(normalized)
+    if (!parsed.username && !parsed.password) {
+      return `${parsed.protocol}//${parsed.host}`
+    }
+    return `${parsed.protocol}//****:****@${parsed.host}`
+  } catch {
+    return ''
   }
 }
 
@@ -254,41 +270,65 @@ function buildProxyEnvOverlay({ httpProxy, httpsProxy, noProxy }, existingNoProx
 }
 
 /**
- * Resolve proxy environment variables for Tripo CLI child processes:
- * 1. If `HTTPS_PROXY` / `HTTP_PROXY` is already set in `baseEnv`, keep it untouched
- *    (only ensuring loopback `NO_PROXY` entries exist if `NO_PROXY` was empty).
- * 2. If only `ALL_PROXY` / `all_proxy` is set with an `http(s)://` URL, mirror it onto
- *    `HTTPS_PROXY` and `HTTP_PROXY` because `tripo-cli` reads only `HTTP(S)_PROXY`.
- * 3. Otherwise detect Windows Registry (`Internet Settings`) or macOS (`scutil --proxy`)
- *    system proxy settings and verify loopback proxy liveness before applying.
+ * Resolve effective proxy routing metadata (`proxySource`, secret-redacted `proxyUrl`,
+ * and child-process `envOverlay`) across manual override, env vars, and OS system proxy:
+ * 1. Explicit `options.manualProxyUrl` (user-saved HTTP(S) proxy in Plugin Settings).
+ * 2. `HTTPS_PROXY` / `HTTP_PROXY` (or `http(s)://` `ALL_PROXY`) in `baseEnv`.
+ * 3. Windows WinINET Registry (`Internet Settings`) or macOS `scutil --proxy`, verified
+ *    via loopback TCP liveness probe.
  */
-export async function resolveSystemProxyEnv(baseEnv = process.env, options = {}) {
+export async function resolveEffectiveProxyInfo(baseEnv = process.env, options = {}) {
+  const existingNoProxy = readFirstEnv(baseEnv, ['NO_PROXY', 'no_proxy'])
+  const manualNormalized = normalizeHttpProxyUrl(options.manualProxyUrl)
+  if (manualNormalized) {
+    return {
+      proxySource: 'manual',
+      proxyUrl: redactProxyUrl(manualNormalized),
+      envOverlay: buildProxyEnvOverlay(
+        { httpProxy: manualNormalized, httpsProxy: manualNormalized, noProxy: '' },
+        existingNoProxy,
+      ),
+    }
+  }
+
   const existingHttps = readFirstEnv(baseEnv, ['HTTPS_PROXY', 'https_proxy'])
   const existingHttp = readFirstEnv(baseEnv, ['HTTP_PROXY', 'http_proxy'])
-  const existingNoProxy = readFirstEnv(baseEnv, ['NO_PROXY', 'no_proxy'])
-
   if (existingHttps || existingHttp) {
-    if (existingNoProxy) return {}
-    const merged = mergeNoProxy('')
-    return { NO_PROXY: merged, no_proxy: merged }
+    const chosen = existingHttps || existingHttp
+    const redacted = redactProxyUrl(chosen)
+    return {
+      proxySource: 'env',
+      ...(redacted ? { proxyUrl: redacted } : {}),
+      envOverlay: existingNoProxy ? {} : { NO_PROXY: mergeNoProxy(''), no_proxy: mergeNoProxy('') },
+    }
   }
 
   const allProxy = normalizeHttpProxyUrl(readFirstEnv(baseEnv, ['ALL_PROXY', 'all_proxy']))
   if (allProxy) {
-    return buildProxyEnvOverlay({ httpProxy: allProxy, httpsProxy: allProxy, noProxy: '' }, existingNoProxy)
+    return {
+      proxySource: 'env',
+      proxyUrl: redactProxyUrl(allProxy),
+      envOverlay: buildProxyEnvOverlay({ httpProxy: allProxy, httpsProxy: allProxy, noProxy: '' }, existingNoProxy),
+    }
   }
 
   const platform = options.platform ?? process.platform
   const useCache = options.reader === undefined && options.probe === undefined
   const now = Date.now()
   if (useCache && cached.platform === platform && now < cached.expiresAt) {
-    return cached.result ? buildProxyEnvOverlay(cached.result, existingNoProxy) : {}
+    if (!cached.result) return { proxySource: 'direct', envOverlay: {} }
+    const primary = cached.result.httpsProxy || cached.result.httpProxy
+    return {
+      proxySource: 'system',
+      proxyUrl: redactProxyUrl(primary),
+      envOverlay: buildProxyEnvOverlay(cached.result, existingNoProxy),
+    }
   }
 
   const detected = queryOsSystemProxySync(platform, options.reader)
-  if (!detected) {
+  if (!detected || (!detected.httpProxy && !detected.httpsProxy)) {
     if (useCache) cached = { expiresAt: now + CACHE_TTL_MS, platform, result: null }
-    return {}
+    return { proxySource: 'direct', envOverlay: {} }
   }
 
   const probe = options.probe ?? probeProxyEndpointReachable
@@ -296,9 +336,18 @@ export async function resolveSystemProxyEnv(baseEnv = process.env, options = {})
   const reachable = await probe(primaryUrl)
   if (!reachable) {
     if (useCache) cached = { expiresAt: now + 5_000, platform, result: null }
-    return {}
+    return { proxySource: 'direct', envOverlay: {} }
   }
 
   if (useCache) cached = { expiresAt: now + CACHE_TTL_MS, platform, result: detected }
-  return buildProxyEnvOverlay(detected, existingNoProxy)
+  return {
+    proxySource: 'system',
+    proxyUrl: redactProxyUrl(primaryUrl),
+    envOverlay: buildProxyEnvOverlay(detected, existingNoProxy),
+  }
+}
+
+export async function resolveSystemProxyEnv(baseEnv = process.env, options = {}) {
+  const info = await resolveEffectiveProxyInfo(baseEnv, options)
+  return info.envOverlay
 }

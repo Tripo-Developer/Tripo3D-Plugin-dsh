@@ -17,7 +17,12 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { atomicRenameWithRetry, bundledCli, extractCliError } from './task.js'
-import { resolveSystemProxyEnv } from './system-proxy.js'
+import {
+  invalidateSystemProxyCache,
+  normalizeHttpProxyUrl,
+  redactProxyUrl,
+  resolveEffectiveProxyInfo,
+} from './system-proxy.js'
 import { isRegionalVerificationUrl, isTaskProfile, taskRegions } from './workspace.js'
 
 const CLI_KEY = 'DSH_TRIPO_CLI'
@@ -26,8 +31,13 @@ const KEY_KEY = 'DSH_TRIPO_API_KEY'
 const REGION_KEY = 'DSH_TRIPO_REGION'
 const PROFILE_KEY = 'DSH_TRIPO_PROFILE'
 const SOURCE_KEY = 'DSH_TRIPO_KEY_SOURCE'
+const PROXY_KEY = 'DSH_TRIPO_PROXY'
 
 const SHIM_PATH = fileURLToPath(new URL('./cli-shim.js', import.meta.url))
+const INTERACTIVE_PROBE_ENV = Object.freeze({
+  TRIPO_DSH_HTTP_TIMEOUT_MS: '5000',
+  TRIPO_DSH_MAX_RETRIES: '0',
+})
 
 export const tripoShellVariables = {
   [CLI_KEY]: { description: 'The Tripo CLI entry shipped with this plugin (POSIX: ELECTRON_RUN_AS_NODE=1 "$DSH_TRIPO_NODE" "$DSH_TRIPO_CLI" <command>; PowerShell: $env:ELECTRON_RUN_AS_NODE=\'1\'; & $env:DSH_TRIPO_NODE $env:DSH_TRIPO_CLI <command>).' },
@@ -36,6 +46,7 @@ export const tripoShellVariables = {
   [REGION_KEY]: { description: 'Active Tripo region for the current session: cn or ov.' },
   [PROFILE_KEY]: { description: 'Active Tripo CLI profile name when credentials come from the host profile store.' },
   [SOURCE_KEY]: { description: 'Origin of DSH_TRIPO_API_KEY: env or profile.' },
+  [PROXY_KEY]: { description: 'Optional HTTP(S) proxy URL configured for Tripo CLI on the host.' },
 }
 
 export function topUpUrlForRegion(region) {
@@ -108,6 +119,31 @@ function hasAnyStoredHostProfiles() {
   const cfg = loadHostTripoConfig()
   if (!cfg?.profiles || typeof cfg.profiles !== 'object') return false
   return Object.values(cfg.profiles).some(entry => typeof entry?.api_key === 'string' && entry.api_key.trim().length > 0)
+}
+
+export function readHostManualProxyUrl(cfg = loadHostTripoConfig()) {
+  const raw = cfg?.dsh_proxy_url
+  return typeof raw === 'string' ? (normalizeHttpProxyUrl(raw) ?? '') : ''
+}
+
+export async function resolveHostTripoProxyInfo(baseEnv = process.env) {
+  const manualProxyUrl = readHostManualProxyUrl()
+  const info = await resolveEffectiveProxyInfo(baseEnv, {
+    ...(manualProxyUrl ? { manualProxyUrl } : {}),
+  })
+  return {
+    ...info,
+    manualProxyUrl: manualProxyUrl ? redactProxyUrl(manualProxyUrl) : '',
+  }
+}
+
+function buildProxyStatusMeta(proxyInfo) {
+  if (!proxyInfo || typeof proxyInfo !== 'object') return {}
+  return {
+    ...(proxyInfo.proxySource ? { proxySource: proxyInfo.proxySource } : {}),
+    ...(proxyInfo.proxyUrl ? { proxyUrl: proxyInfo.proxyUrl } : {}),
+    ...(proxyInfo.manualProxyUrl ? { manualProxyUrl: proxyInfo.manualProxyUrl } : {}),
+  }
 }
 
 async function resolveAtomicWriteTarget(candidatePath) {
@@ -209,6 +245,8 @@ export function registerTripoShellEnv(ctx, config) {
       const regionHint = configured === 'cn' || configured === 'ov' ? configured : undefined
       const facts = { [NODE_KEY]: process.execPath }
       if (rawCli) facts[CLI_KEY] = SHIM_PATH
+      const manualProxy = readHostManualProxyUrl()
+      if (manualProxy) facts[PROXY_KEY] = manualProxy
       const cred = readHostTripoCredentials(regionHint)
       if (cred?.key) {
         facts[KEY_KEY] = cred.key
@@ -231,14 +269,23 @@ export function tripoCliEnv(dshEnv = {}, requestedProfile) {
     const region = dshEnv[REGION_KEY]
     if (region === 'cn' || region === 'ov') env.TRIPO_REGION = region
   }
+  const manualProxy = normalizeHttpProxyUrl(dshEnv[PROXY_KEY])
+  if (manualProxy) {
+    env.HTTPS_PROXY = manualProxy
+    env.https_proxy = manualProxy
+    env.HTTP_PROXY = manualProxy
+    env.http_proxy = manualProxy
+    env.NODE_USE_ENV_PROXY = '1'
+  }
   return env
 }
 
-function hostCleanEnv(extraEnv = {}) {
+function hostCleanEnv(extraEnv = {}, { stripProxy = false } = {}) {
   const env = {}
   for (const [k, v] of Object.entries(process.env)) {
     const upper = k.toUpperCase()
     if (upper === 'TRIPO_API_KEY' || upper === 'TRIPO_REGION' || upper === 'TRIPO_PROFILE' || upper.startsWith('DSH_TRIPO_') || v === undefined) continue
+    if (stripProxy && (upper === 'HTTPS_PROXY' || upper === 'HTTP_PROXY' || upper === 'ALL_PROXY' || upper === 'NODE_USE_ENV_PROXY')) continue
     env[k] = v
   }
   if (process.versions?.electron || process.env.ELECTRON_RUN_AS_NODE) env.ELECTRON_RUN_AS_NODE = '1'
@@ -250,17 +297,31 @@ function hostCleanEnv(extraEnv = {}) {
 
 const activeHostChildren = new Set()
 
-async function runHostCli(cliPath, args, timeoutMs = 30_000, { background = false, extraEnv, signal } = {}) {
+function isNetworkCliFailure(res, errMsg = '') {
+  if (res?.timedOut || res?.exitCode === 7) return true
+  const combined = `${errMsg} ${typeof res?.data?.error === 'string' ? res.data.error : ''} ${res?.stderr ?? ''}`
+  return /network error|fetch failed|cannot reach|authorization service unavailable|request timed out|timed out|ECONN|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|socket hang up|proxy|HTTP 50[234]/i.test(combined)
+}
+
+function classifyAccountFailure(res, errMsg = '') {
+  if (res?.exitCode === 3 && !isNetworkCliFailure(res, errMsg)) return 'authInvalid'
+  if (isNetworkCliFailure(res, errMsg)) return 'networkUnreachable'
+  return 'verificationFailed'
+}
+
+async function runHostCli(cliPath, args, timeoutMs = 30_000, { background = false, extraEnv, signal, directOnly = false, targetRegion } = {}) {
   if (signal?.aborted) {
     throw signal.reason ?? new Error('Aborted')
   }
-  const proxyEnv = await resolveSystemProxyEnv(process.env)
+  const proxyInfo = directOnly
+    ? { proxySource: 'direct', envOverlay: {}, manualProxyUrl: readHostManualProxyUrl() ? redactProxyUrl(readHostManualProxyUrl()) : '' }
+    : await resolveHostTripoProxyInfo(process.env)
   if (signal?.aborted) {
     throw signal.reason ?? new Error('Aborted')
   }
-  return new Promise((resolvePromise, rejectPromise) => {
+  const firstRun = await new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, [cliPath, ...args], {
-      env: hostCleanEnv({ ...proxyEnv, ...extraEnv }),
+      env: hostCleanEnv({ ...proxyInfo.envOverlay, ...extraEnv }, { stripProxy: directOnly }),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: false,
       windowsHide: true,
@@ -273,11 +334,13 @@ async function runHostCli(cliPath, args, timeoutMs = 30_000, { background = fals
     }
     let stdout = ''
     let stderr = ''
+    let timedOut = false
     const onAbort = () => {
       try { child.kill('SIGTERM') } catch {}
     }
     signal?.addEventListener('abort', onAbort, { once: true })
     const timer = setTimeout(() => {
+      timedOut = true
       try { child.kill('SIGTERM') } catch {}
     }, timeoutMs)
     timer.unref?.()
@@ -297,9 +360,29 @@ async function runHostCli(cliPath, args, timeoutMs = 30_000, { background = fals
       activeHostChildren.delete(child)
       let data
       try { data = JSON.parse(stdout) } catch {}
-      resolvePromise({ exitCode: code ?? 1, stdout, stderr, data })
+      resolvePromise({ exitCode: code ?? 1, stdout, stderr, data, timedOut, proxyInfo })
     })
   })
+  // If an auto-detected OS system proxy fails to reach China mainland (`cn` / tripo3d.com) —
+  // e.g. user enabled Global Proxy with a dead overseas node — retry once via direct connection.
+  if (
+    !directOnly
+    && !background
+    && targetRegion === 'cn'
+    && proxyInfo.proxySource === 'system'
+    && firstRun.exitCode !== 0
+    && isNetworkCliFailure(firstRun)
+    && !signal?.aborted
+  ) {
+    return await runHostCli(cliPath, args, timeoutMs, {
+      background,
+      extraEnv,
+      signal,
+      directOnly: true,
+      targetRegion,
+    })
+  }
+  return firstRun
 }
 
 // Keyed by `profileKey` (`effectiveHostProfileName(profile)`) because ~/.tripo/pending-login.json
@@ -408,16 +491,21 @@ export async function signInOnHost({ region, profile: rawProfile, runner, signal
   if (existing && existing.view.region !== region) {
     try { existing.controller.abort() } catch {}
     activeSignIns.delete(profileKey)
+    await existing.settled?.catch(() => {})
   }
   await clearMismatchedDiskPendingGrant(region, profile)
 
   const cliPath = bundledCli()
   const execCli = runner ?? ((args, timeoutMs, opts) => {
     if (!cliPath) throw new Error('Bundled Tripo CLI is unavailable on this host.')
-    return runHostCli(cliPath, args, timeoutMs, opts)
+    return runHostCli(cliPath, args, timeoutMs, { ...opts, targetRegion: region })
   })
   const baseArgs = ['login', '--region', region, ...(profile ? ['--profile', profile] : []), '--no-open', '--json']
-  const started = await execCli([...baseArgs, '--no-wait'], 30_000, { background: false, signal })
+  const started = await execCli([...baseArgs, '--no-wait'], 15_000, {
+    background: false,
+    extraEnv: INTERACTIVE_PROBE_ENV,
+    signal,
+  })
   const payload = started?.data ?? {}
   if (started.exitCode === 0 && payload.status === 'logged_in') {
     const resolvedRegion = taskRegions.includes(payload.region) ? payload.region : region
@@ -459,13 +547,17 @@ export async function signInOnHost({ region, profile: rawProfile, runner, signal
   if (current) {
     try { current.controller.abort() } catch {}
     activeSignIns.delete(profileKey)
+    await current.settled?.catch(() => {})
   }
 
   const controller = new AbortController()
-  const record = { view, startedKey, expiresAt: Date.now() + expiresIn * 1000, controller }
+  const record = { view, startedKey, expiresAt: Date.now() + expiresIn * 1000, controller, settled: null }
   activeSignIns.set(profileKey, record)
-  Promise.resolve()
-    .then(() => execCli(baseArgs, (expiresIn + 30) * 1000, { background: true, signal: controller.signal }))
+  record.settled = Promise.resolve()
+    .then(() => {
+      if (controller.signal.aborted) return null
+      return execCli(baseArgs, (expiresIn + 30) * 1000, { background: true, signal: controller.signal })
+    })
     .then((done) => {
       if (done?.exitCode === 0) invalidateHostTripoCache()
     })
@@ -551,6 +643,7 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
   await tryRedeemParked(false)
 
   const hasStoredProfile = hasAnyStoredHostProfiles()
+  const proxyMeta = buildProxyStatusMeta(await resolveHostTripoProxyInfo(process.env))
   // Return the profile's active pending login regardless of `regionHint` so chat-initiated
   // `ov` device logins immediately trigger UI polling and region sync; the UI still validates
   // `pending.region === siteRegion` before rendering a device box for a manually chosen site.
@@ -563,6 +656,7 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
       connected: false,
       ...(regionHint ? { region: regionHint } : {}),
       hasStoredProfile,
+      ...proxyMeta,
       topUpUrl: topUpUrlForRegion(fallbackRegion),
       ...(pending ? { pendingLogin: pending } : {}),
     }
@@ -570,24 +664,37 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
 
   const probeWhoami = async (targetCred) => {
     const pRegion = targetCred.region ?? regionHint
-    let res = await execCli(['whoami', '--json'], 15_000, {
+    let res = await execCli(['whoami', '--json'], 10_000, {
       background: false,
       extraEnv: {
+        ...INTERACTIVE_PROBE_ENV,
         TRIPO_API_KEY: targetCred.key,
         ...(pRegion ? { TRIPO_REGION: pRegion } : {}),
       },
+      targetRegion: pRegion,
       signal,
     })
+    let effectiveRegion = pRegion
     if (res.exitCode === 3 && !targetCred.explicitRegion) {
       const alternateRegion = (pRegion ?? 'ov') === 'cn' ? 'ov' : 'cn'
-      const retry = await execCli(['whoami', '--json'], 15_000, {
+      const retry = await execCli(['whoami', '--json'], 10_000, {
         background: false,
-        extraEnv: { TRIPO_API_KEY: targetCred.key, TRIPO_REGION: alternateRegion },
+        extraEnv: {
+          ...INTERACTIVE_PROBE_ENV,
+          TRIPO_API_KEY: targetCred.key,
+          TRIPO_REGION: alternateRegion,
+        },
+        targetRegion: alternateRegion,
         signal,
       })
-      if (retry.exitCode === 0) res = retry
+      // If alternate region succeeded OR failed due to network (meaning the key might belong to
+      // the unreachable alternate region rather than being invalid!), prefer the alternate verdict.
+      if (retry.exitCode === 0 || isNetworkCliFailure(retry)) {
+        res = retry
+        effectiveRegion = alternateRegion
+      }
     }
-    return { res, probeRegion: pRegion }
+    return { res, probeRegion: effectiveRegion }
   }
 
   const probeRegionFallback = cred.region ?? regionHint
@@ -597,6 +704,7 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
     if (res.exitCode === 3 && await tryRedeemParked(true) && cred?.key) {
       ({ res, probeRegion } = await probeWhoami(cred))
     }
+    const effectiveMeta = res?.proxyInfo ? buildProxyStatusMeta(res.proxyInfo) : proxyMeta
     const data = res?.data ?? {}
     if (res.exitCode === 0 && taskRegions.includes(data.region) && Number.isFinite(data.balance)) {
       const live = activeSignIns.get(profileKey)
@@ -616,11 +724,13 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
         maskedKey: maskTripoApiKey(cred.key),
         balance: data.balance,
         ...(Number.isFinite(data.frozen) ? { frozen: data.frozen } : {}),
+        ...effectiveMeta,
         topUpUrl: topUpUrlForRegion(data.region),
         ...(pending ? { pendingLogin: pending } : {}),
       }
     }
     const pending = currentPending()
+    const errText = extractCliError(data, res?.timedOut ? 'Network request timed out while verifying Tripo account.' : 'Stored Tripo credentials could not be verified.', res?.stderr)
     return {
       connected: false,
       ...(probeRegion ? { region: probeRegion } : {}),
@@ -628,13 +738,16 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
       hasStoredProfile,
       ...(cred.profile ? { profile: cred.profile } : {}),
       maskedKey: maskTripoApiKey(cred.key),
+      ...effectiveMeta,
       topUpUrl: topUpUrlForRegion(probeRegion ?? 'ov'),
-      error: extractCliError(data, 'Stored Tripo credentials could not be verified.', res?.stderr),
+      errorCode: classifyAccountFailure(res, errText),
+      error: errText,
       ...(pending ? { pendingLogin: pending } : {}),
     }
   } catch (err) {
     signal?.throwIfAborted?.()
     const pending = currentPending()
+    const errMsg = err instanceof Error ? err.message : 'Could not verify Tripo account status.'
     return {
       connected: false,
       ...(probeRegionFallback ? { region: probeRegionFallback } : {}),
@@ -642,8 +755,10 @@ export async function inspectHostTripoAccount({ region: preferredRegion, profile
       hasStoredProfile,
       ...(cred.profile ? { profile: cred.profile } : {}),
       maskedKey: maskTripoApiKey(cred.key),
+      ...proxyMeta,
       topUpUrl: topUpUrlForRegion(probeRegionFallback ?? 'ov'),
-      error: extractCliError(null, err instanceof Error ? err.message : 'Could not verify Tripo account status.'),
+      errorCode: classifyAccountFailure(null, errMsg),
+      error: extractCliError(null, errMsg),
       ...(pending ? { pendingLogin: pending } : {}),
     }
   }
@@ -672,16 +787,27 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
   const cliPath = bundledCli()
   const execCli = runner ?? ((args, timeoutMs, opts) => {
     if (!cliPath) throw new Error('Bundled Tripo CLI is unavailable on this host.')
-    return runHostCli(cliPath, args, timeoutMs, opts)
+    return runHostCli(cliPath, args, timeoutMs, { ...opts, targetRegion: region })
   })
-  const verify = await execCli(['whoami', '--json'], 15_000, {
+  const verify = await execCli(['whoami', '--json'], 10_000, {
     background: false,
-    extraEnv: { TRIPO_API_KEY: trimmed, TRIPO_REGION: region },
+    extraEnv: {
+      ...INTERACTIVE_PROBE_ENV,
+      TRIPO_API_KEY: trimmed,
+      TRIPO_REGION: region,
+    },
     signal,
   })
   const data = verify?.data ?? {}
   if (verify.exitCode !== 0 || !taskRegions.includes(data.region) || !Number.isFinite(data.balance)) {
     throw new Error(extractCliError(data, 'Authentication failed: invalid API key or wrong site region.', verify?.stderr))
+  }
+
+  const savedRecord = activeSignIns.get(profile)
+  if (savedRecord) {
+    try { savedRecord.controller.abort() } catch {}
+    activeSignIns.delete(profile)
+    await savedRecord.settled?.catch(() => {})
   }
 
   let existing = {}
@@ -702,11 +828,6 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
     },
   }
   await writeHostTripoConfigAtomically(nextConfig)
-  const savedRecord = activeSignIns.get(profile)
-  if (savedRecord) {
-    try { savedRecord.controller.abort() } catch {}
-    activeSignIns.delete(profile)
-  }
 
   const envKey = process.env.TRIPO_API_KEY
   if (typeof envKey === 'string' && envKey.trim()) {
@@ -714,9 +835,11 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
     return {
       ...activeEnvState,
       hasStoredProfile: true,
+      errorCode: 'envOverrideNotice',
       error: 'Saved profile key to host, while TRIPO_API_KEY in the host environment remains active for default sessions.',
     }
   }
+  const proxyMeta = buildProxyStatusMeta(await resolveHostTripoProxyInfo(process.env))
   return {
     connected: true,
     region: data.region,
@@ -726,8 +849,48 @@ export async function saveHostTripoApiKey({ region, apiKey, profile: rawProfile,
     maskedKey: maskTripoApiKey(trimmed),
     balance: data.balance,
     ...(Number.isFinite(data.frozen) ? { frozen: data.frozen } : {}),
+    ...proxyMeta,
     topUpUrl: topUpUrlForRegion(data.region),
   }
+}
+
+/**
+ * Save or clear an explicit HTTP(S) proxy override on the Host (`~/.tripo/config.json`)
+ * and immediately return updated account status + proxy routing metadata.
+ */
+export async function saveHostTripoProxy({ proxyUrl, region, profile, runner, signal } = {}) {
+  if (typeof proxyUrl !== 'string' || proxyUrl.length > 512) {
+    throw new Error('Enter a valid HTTP(S) proxy URL (e.g. http://127.0.0.1:7897) or leave empty to auto-detect.')
+  }
+  const trimmed = proxyUrl.trim()
+  let normalized = ''
+  if (trimmed) {
+    const parsed = normalizeHttpProxyUrl(trimmed)
+    if (!parsed) {
+      throw new Error('Proxy URL must use http:// or https:// (for example http://127.0.0.1:7897).')
+    }
+    normalized = parsed
+  }
+
+  let existing = {}
+  const currentPath = hostConfigPath()
+  try {
+    existing = normalizeHostConfig(JSON.parse(await readFile(currentPath, 'utf8')))
+  } catch {}
+  if (normalized && /^https?:\/\/\*{4}:\*{4}@/i.test(normalized)) {
+    const storedManual = readHostManualProxyUrl(existing)
+    if (storedManual && redactProxyUrl(storedManual) === normalized) {
+      normalized = storedManual
+    } else {
+      throw new Error('Enter the full proxy username and password instead of the masked placeholder.')
+    }
+  }
+  const nextConfig = { ...existing }
+  if (normalized) nextConfig.dsh_proxy_url = normalized
+  else delete nextConfig.dsh_proxy_url
+  await writeHostTripoConfigAtomically(nextConfig)
+  invalidateSystemProxyCache()
+  return await inspectHostTripoAccount({ region, profile, runner, signal })
 }
 
 /** Remove stored Host profile credentials first, then report remaining active status (e.g. TRIPO_API_KEY env). */
@@ -735,6 +898,15 @@ export async function signOutHostTripoAccount({ profile: rawProfile, runner, sig
   const profile = rawProfile === '' || rawProfile === null ? undefined : rawProfile
   if (profile !== undefined && !isTaskProfile(profile)) {
     throw new Error('Invalid Tripo profile name.')
+  }
+  if (!profile) {
+    const waiters = []
+    for (const entry of activeSignIns.values()) {
+      try { entry.controller.abort() } catch {}
+      if (entry.settled) waiters.push(entry.settled.catch(() => {}))
+    }
+    activeSignIns.clear()
+    await Promise.all(waiters)
   }
   const currentPath = hostConfigPath()
   let hadFile = false
@@ -746,6 +918,14 @@ export async function signOutHostTripoAccount({ profile: rawProfile, runner, sig
     invalidateHostTripoCache()
   }
   const targetProfile = profile || existing.active_profile || 'default'
+  if (profile) {
+    const live = activeSignIns.get(targetProfile)
+    if (live) {
+      try { live.controller.abort() } catch {}
+      activeSignIns.delete(targetProfile)
+      await live.settled?.catch(() => {})
+    }
+  }
   if (hadFile) {
     const profiles = { ...(existing.profiles && typeof existing.profiles === 'object' ? existing.profiles : {}) }
     if (profile) delete profiles[targetProfile]
@@ -758,17 +938,8 @@ export async function signOutHostTripoAccount({ profile: rawProfile, runner, sig
     })
   }
   if (!profile) {
-    for (const entry of activeSignIns.values()) {
-      try { entry.controller.abort() } catch {}
-    }
-    activeSignIns.clear()
     await unlink(pendingGrantFilePath()).catch(() => {})
   } else {
-    const existing = activeSignIns.get(targetProfile)
-    if (existing) {
-      try { existing.controller.abort() } catch {}
-      activeSignIns.delete(targetProfile)
-    }
     try {
       const parked = JSON.parse(await readFile(pendingGrantFilePath(), 'utf8'))
       if ((parked?.profile ?? 'default') === targetProfile) {
@@ -782,12 +953,15 @@ export async function signOutHostTripoAccount({ profile: rawProfile, runner, sig
     const activeEnvState = await inspectHostTripoAccount({ runner, signal })
     return {
       ...activeEnvState,
+      errorCode: 'envOverrideNotice',
       error: 'Cleared local stored Tripo profile; TRIPO_API_KEY from the host environment remains active.',
     }
   }
+  const proxyMeta = buildProxyStatusMeta(await resolveHostTripoProxyInfo(process.env))
   return {
     connected: false,
     hasStoredProfile: hasAnyStoredHostProfiles(),
+    ...proxyMeta,
     topUpUrl: topUpUrlForRegion('ov'),
   }
 }

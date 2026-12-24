@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { readAssetHistory, taskRecoveryKey } from '../plugin/workspace.js'
-import { startCreatorSession } from './creator.jsx'
+import { startCreatorSession, TripoLangSwitch, useTripoTranslate } from './creator.jsx'
 
 const panel = 'tripo-assets'
 
@@ -51,7 +51,8 @@ async function readAssets(events, getResume, sessionId, rowTime, beforeSeq, thro
   }
 }
 
-function AssetPage({ catalog, events, getResume, openAsset, create, t }) {
+function AssetPage({ catalog, events, getResume, openAsset, create, t: dshT }) {
+  const { t, lang, setLang } = useTripoTranslate(dshT)
   const { ids, byId } = useSyncExternalStore(catalog.subscribe, catalog.getSnapshot)
   const sessions = ids.map(id => byId[id]).filter(row => row && !row.blank && row.origin !== 'subagent')
   const [selected, setSelected] = useState('')
@@ -118,7 +119,10 @@ function AssetPage({ catalog, events, getResume, openAsset, create, t }) {
   const assets = ready ? [...loaded.assets].sort((a, b) => b.time - a.time) : []
   const title = (row) => row.displayTitle || row.title || row.id
   return <section className="tripo-dsh-panel tripo-dsh-assets" aria-label={t('assets')}>
-    <h2>{t('assets')}</h2>
+    <div className="tripo-dsh-topbar">
+      <h2>{t('assets')}</h2>
+      <TripoLangSwitch lang={lang} setLang={setLang} label={t('uiLangSwitchLabel')} />
+    </div>
     <div className="tripo-dsh-controls" aria-label={t('creatorTemplates')}>
       <button type="button" onClick={() => create(t)}>{t('creatorNew')}</button>
       <button type="button" onClick={() => create(t, 'character')}>{t('creatorCharacter')}</button>

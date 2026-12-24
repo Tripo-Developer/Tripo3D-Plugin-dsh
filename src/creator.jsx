@@ -1,15 +1,102 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+import enLocale from '../plugin/locale/en.json'
+import zhLocale from '../plugin/locale/zh.json'
 import { isRegionalVerificationUrl } from '../plugin/workspace.js'
 
 const preset = 'tripo-3d-creator'
 const settingsEntry = 'tripo-3d'
 const packageName = '@vastai/tripo-dsh'
 const templates = { character: 'creatorCharacterDraft', prop: 'creatorPropDraft', connection: 'creatorConnectionDraft' }
+const uiLangStorageKey = 'tripo-dsh-ui-lang'
 
 const accountWatchers = new Set()
+const langWatchers = new Set()
 let accountEpoch = 0
 let accountFetchSeq = 0
 let sharedAccountApi
+let uiLangOverride = readInitialUiLangOverride()
+
+function readInitialUiLangOverride() {
+  try {
+    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(uiLangStorageKey) : null
+    if (saved === 'zh' || saved === 'en') return saved
+  } catch {}
+  return 'auto'
+}
+
+export function setTripoUiLang(nextLang) {
+  const normalized = nextLang === 'zh' || nextLang === 'en' ? nextLang : 'auto'
+  if (uiLangOverride === normalized) return
+  uiLangOverride = normalized
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (normalized === 'auto') localStorage.removeItem(uiLangStorageKey)
+      else localStorage.setItem(uiLangStorageKey, normalized)
+    }
+  } catch {}
+  for (const listener of langWatchers) listener()
+}
+
+function subscribeUiLang(listener) {
+  langWatchers.add(listener)
+  return () => langWatchers.delete(listener)
+}
+
+function interpolateTemplate(template, params) {
+  if (typeof template !== 'string') return ''
+  if (!params || typeof params !== 'object') return template
+  return template.replace(/\{([A-Za-z0-9_]+)\}/g, (_, key) => (
+    Object.hasOwn(params, key) && params[key] !== undefined && params[key] !== null
+      ? String(params[key])
+      : `{${key}}`
+  ))
+}
+
+function detectEffectiveUiLang(override, dshT) {
+  if (override === 'zh' || override === 'en') return override
+  try {
+    if (typeof dshT === 'function' && dshT('creatorRegionOv') === zhLocale.workspace.creatorRegionOv) {
+      return 'zh'
+    }
+  } catch {}
+  return 'en'
+}
+
+export function useTripoTranslate(dshT) {
+  const override = useSyncExternalStore(subscribeUiLang, () => uiLangOverride)
+  const lang = detectEffectiveUiLang(override, dshT)
+  const dict = lang === 'zh' ? zhLocale.workspace : enLocale.workspace
+  const t = useCallback((key, params) => {
+    if (override === 'auto' && typeof dshT === 'function') {
+      const candidate = dshT(key, params)
+      if (typeof candidate === 'string' && candidate && candidate !== key) return candidate
+    }
+    const entry = dict?.[key] ?? enLocale.workspace?.[key]
+    return typeof entry === 'string' ? interpolateTemplate(entry, params) : String(key)
+  }, [override, dshT, dict])
+  return { t, lang, setLang: setTripoUiLang }
+}
+
+export function TripoLangSwitch({ lang, setLang, label }) {
+  return <span className="tripo-dsh-lang-switch" role="group" aria-label={label}>
+    <button
+      type="button"
+      className="tripo-dsh-lang-btn"
+      aria-pressed={lang === 'zh'}
+      onClick={() => setLang('zh')}
+    >
+      {zhLocale.workspace.uiLangZh}
+    </button>
+    <button
+      type="button"
+      className="tripo-dsh-lang-btn"
+      aria-pressed={lang === 'en'}
+      onClick={() => setLang('en')}
+    >
+      {enLocale.workspace.uiLangEn}
+    </button>
+  </span>
+}
 
 export function notifyTripoAccountChanged() {
   accountEpoch += 1
@@ -126,17 +213,109 @@ function formatNumber(n) {
   return typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString() : '0'
 }
 
-function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion, t }) {
+export function resolveAccountBadgeInfo({ loading, status, fallbackRegion = 'ov', t, variant = 'settings' }) {
+  const regionLabel = (r) => t(r === 'cn' ? 'creatorRegionCn' : 'creatorRegionOv')
+  if (loading && !status) {
+    return {
+      tone: 'checking',
+      connected: false,
+      label: t(variant === 'capsule' ? 'capsuleChecking' : 'accountCheckingBadge'),
+    }
+  }
+  if (status?.connected) {
+    const region = regionLabel(status.region)
+    return {
+      tone: 'connected',
+      connected: true,
+      label: variant === 'capsule'
+        ? t('capsuleCredits', { region, balance: formatNumber(status.balance) })
+        : t('accountConnectedBadge', { region }),
+    }
+  }
+  if (status?.maskedKey) {
+    const region = regionLabel(status.region ?? fallbackRegion)
+    if (status.errorCode === 'authInvalid') {
+      return {
+        tone: 'error',
+        connected: false,
+        label: t(variant === 'capsule' ? 'capsuleInvalid' : 'accountInvalidBadge', { region }),
+      }
+    }
+    return {
+      tone: 'warning',
+      connected: false,
+      label: t(variant === 'capsule' ? 'capsuleSavedUnreachable' : 'accountSavedUnreachableBadge', { region }),
+    }
+  }
+  return {
+    tone: 'disconnected',
+    connected: false,
+    label: t(variant === 'capsule' ? 'capsuleNotConnected' : 'accountDisconnectedBadge'),
+  }
+}
+
+function describeNetworkRoute(status, t) {
+  if (!status?.proxySource) return ''
+  if (status.proxySource === 'manual' && status.proxyUrl) {
+    return t('accountRouteManual', { proxy: status.proxyUrl })
+  }
+  if (status.proxySource === 'system' && status.proxyUrl) {
+    return t('accountRouteSystem', { proxy: status.proxyUrl })
+  }
+  if (status.proxySource === 'env' && status.proxyUrl) {
+    return t('accountRouteEnv', { proxy: status.proxyUrl })
+  }
+  return t('accountRouteDirect')
+}
+
+function describeAccountDiagnostic(status, siteRegion, t) {
+  if (!status) return null
+  const regionName = (r) => t(r === 'cn' ? 'creatorRegionCn' : 'creatorRegionOv')
+  const effectiveRegion = status.region === 'cn' || status.region === 'ov' ? status.region : siteRegion
+  if (status.errorCode === 'envOverrideNotice') {
+    return { tone: 'info', text: t('accountGuideEnvOverride') }
+  }
+  if (!status.connected && status.maskedKey) {
+    if (status.errorCode === 'authInvalid') {
+      return { tone: 'error', text: t('accountGuideKeyInvalid', { region: regionName(effectiveRegion) }) }
+    }
+    if (status.proxySource && status.proxySource !== 'direct' && status.proxyUrl) {
+      return {
+        tone: 'warning',
+        text: t('accountGuideProxyUnreachable', {
+          region: regionName(effectiveRegion),
+          proxy: status.proxyUrl,
+        }),
+      }
+    }
+    return {
+      tone: 'warning',
+      text: t(effectiveRegion === 'ov' ? 'accountGuideOvDirectUnreachable' : 'accountGuideCnDirectUnreachable'),
+    }
+  }
+  return null
+}
+
+function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion, t, lang, setLang }) {
   const [siteRegion, setSiteRegion] = useState(preferredRegion === 'cn' || preferredRegion === 'ov' ? preferredRegion : 'cn')
   const [userSelectedRegion, setUserSelectedRegion] = useState(false)
   const [localPending, setLocalPending] = useState(null)
   const [showKeyForm, setShowKeyForm] = useState(false)
+  const [showProxyForm, setShowProxyForm] = useState(false)
   const [apiKey, setApiKey] = useState('')
+  const [proxyInput, setProxyInput] = useState('')
+  const [proxyInputDirty, setProxyInputDirty] = useState(false)
   const [busy, setBusy] = useState('')
   const [feedback, setFeedback] = useState(null)
   const [errorDetail, setErrorDetail] = useState('')
   const statusQueryRegion = userSelectedRegion ? siteRegion : preferredRegion
   const { loading, status, settledSeq, accountApi, refresh } = useTripoAccount(explicitAccountApi, statusQueryRegion)
+
+  useEffect(() => {
+    if (!proxyInputDirty) {
+      setProxyInput(status?.manualProxyUrl ?? '')
+    }
+  }, [status?.manualProxyUrl, proxyInputDirty])
 
   useEffect(() => {
     const serverPendingRegion = status?.pendingLogin?.region
@@ -147,24 +326,29 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
       setSiteRegion(serverPendingRegion)
       return
     }
-    if (status?.connected && (status.region === 'cn' || status.region === 'ov')) {
+    const statusRegion = status?.region === 'cn' || status?.region === 'ov' ? status.region : undefined
+    if (status?.connected && statusRegion) {
       if (!status.pendingLogin) {
         setErrorDetail('')
-        if (userSelectedRegion && siteRegion === status.region && (!localPending || settledSeq >= localPending.minFetchSeq)) {
+        if (userSelectedRegion && siteRegion === statusRegion && (!localPending || settledSeq >= localPending.minFetchSeq)) {
           setUserSelectedRegion(false)
         } else if (!userSelectedRegion) {
-          setSiteRegion(status.region)
+          setSiteRegion(statusRegion)
         }
       }
-    } else if (!status?.connected && !userSelectedRegion && (preferredRegion === 'cn' || preferredRegion === 'ov')) {
-      setSiteRegion(preferredRegion)
+    } else if (!status?.connected && !userSelectedRegion) {
+      if (status?.maskedKey && statusRegion) {
+        setSiteRegion(statusRegion)
+      } else if (preferredRegion === 'cn' || preferredRegion === 'ov') {
+        setSiteRegion(preferredRegion)
+      }
     }
-  }, [status?.connected, status?.region, status?.pendingLogin, settledSeq, localPending, preferredRegion, siteRegion, userSelectedRegion])
+  }, [status?.connected, status?.maskedKey, status?.region, status?.pendingLogin, settledSeq, localPending, preferredRegion, siteRegion, userSelectedRegion])
 
   if (!accountApi) return null
 
   const regionName = (r) => t(r === 'cn' ? 'creatorRegionCn' : 'creatorRegionOv')
-  const activeRegionForLinks = !userSelectedRegion && status?.connected && !status?.pendingLogin && (status.region === 'cn' || status.region === 'ov')
+  const activeRegionForLinks = !userSelectedRegion && (status?.connected || status?.maskedKey) && !status?.pendingLogin && (status.region === 'cn' || status.region === 'ov')
     ? status.region
     : siteRegion
   const topUpUrl = activeRegionForLinks === 'cn' ? 'https://developers.tripo3d.com' : 'https://developers.tripo3d.ai'
@@ -177,6 +361,18 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
     && isRegionalVerificationUrl(candidatePending.verification_url, siteRegion))
     ? candidatePending
     : null
+  const badge = resolveAccountBadgeInfo({ loading, status, fallbackRegion: siteRegion, t, variant: 'settings' })
+  const routeSummary = describeNetworkRoute(status, t)
+  const diagnostic = describeAccountDiagnostic(status, siteRegion, t)
+  const showSwitchHint = Boolean(
+    status?.connected
+    && userSelectedRegion
+    && (status.region === 'cn' || status.region === 'ov')
+    && status.region !== siteRegion
+    && !pending,
+  )
+  const showUnconnectedSiteHint = Boolean((Boolean(status) || !loading) && !status?.connected && !status?.maskedKey && !pending)
+  const canSetProxy = typeof accountApi.setProxy === 'function'
 
   const handleRegionChange = (event) => {
     const nextRegion = event.target.value
@@ -207,11 +403,10 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
         openExternalVerificationUrl(loginResult.verification_url, siteRegion)
       }
       notifyTripoAccountChanged()
-    } catch (err) {
+    } catch {
       setLocalPending(null)
       setFeedback('accountSignInFailed')
-      const msg = err instanceof Error && err.message && err.message !== 'Tripo account service unavailable' ? err.message : ''
-      setErrorDetail(msg)
+      setShowProxyForm(true)
     } finally {
       setBusy('')
     }
@@ -231,13 +426,35 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
       setUserSelectedRegion(false)
       setFeedback('accountKeySaved')
       notifyTripoAccountChanged()
-    } catch (err) {
+    } catch {
       setFeedback('accountAuthFailed')
-      const msg = err instanceof Error && err.message && err.message !== 'Tripo account service unavailable' ? err.message : ''
-      setErrorDetail(msg)
     } finally {
       setBusy('')
     }
+  }
+
+  const applyProxyValue = async (nextProxyUrl) => {
+    if (busy || !canSetProxy) return
+    setBusy('saveproxy')
+    setFeedback(null)
+    setErrorDetail('')
+    try {
+      const updated = unwrapRemoteReply(await accountApi.setProxy({ proxyUrl: nextProxyUrl, region: siteRegion }))
+      setProxyInput(updated?.manualProxyUrl ?? (nextProxyUrl ? nextProxyUrl.replace(/^([A-Za-z][A-Za-z0-9+.-]*:\/\/)(?!\*{4}:\*{4}@)[^/\s@]+@/i, '$1****:****@') : ''))
+      setProxyInputDirty(false)
+      if (!nextProxyUrl) setShowProxyForm(false)
+      setFeedback('accountProxySaved')
+      notifyTripoAccountChanged()
+    } catch {
+      setFeedback('accountProxyFailed')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const handleSaveProxy = async (event) => {
+    event.preventDefault()
+    await applyProxyValue(proxyInput.trim())
   }
 
   const handleSignOut = async () => {
@@ -260,25 +477,31 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
   return <section className="tripo-dsh-result tripo-dsh-account-card" aria-label={t('accountSectionTitle')}>
     <div className="tripo-dsh-task">
       <h3>{t('accountSectionTitle')}</h3>
-      <span className="tripo-dsh-badge" data-connected={Boolean(status?.connected)}>
-        {status?.connected
-          ? t('accountConnectedBadge', { region: regionName(status.region) })
-          : t('accountDisconnectedBadge')}
-      </span>
+      <div className="tripo-dsh-capsule-bar">
+        <span className="tripo-dsh-badge" data-connected={badge.connected} data-state={badge.tone}>
+          {badge.label}
+        </span>
+        <TripoLangSwitch lang={lang} setLang={setLang} label={t('uiLangSwitchLabel')} />
+      </div>
     </div>
 
-    {status?.connected && <div className="tripo-dsh-account-summary">
-      <p>
+    {(status?.connected || status?.maskedKey) && <div className="tripo-dsh-account-summary">
+      {status.connected ? <p>
         <strong>{t('accountBalanceLabel', { balance: formatNumber(status.balance) })}</strong>
         {typeof status.frozen === 'number' && status.frozen > 0 && ` · ${t('accountFrozenLabel', { frozen: formatNumber(status.frozen) })}`}
         {status.maskedKey && <> · <code>{status.maskedKey}</code></>}
-      </p>
+      </p> : <p>
+        <strong>{t('accountStoredKeyLabel', { key: status.maskedKey })}</strong>
+      </p>}
       <small>
         {status.source === 'env'
           ? t('accountSourceEnv')
           : t('accountSourceProfile', { profile: status.profile ?? 'default' })}
+        {routeSummary ? ` · ${routeSummary}` : ''}
       </small>
     </div>}
+
+    {!status?.connected && !status?.maskedKey && routeSummary && <small className="tripo-dsh-muted">{routeSummary}</small>}
 
     <div className="tripo-dsh-controls tripo-dsh-animation">
       <label>{t('accountSiteRegion')}
@@ -293,6 +516,9 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
       <button type="button" disabled={Boolean(busy)} onClick={() => { setShowKeyForm(v => !v); setFeedback(null) }}>
         {t(showKeyForm ? 'accountHideKeyForm' : 'accountToggleKeyForm')}
       </button>
+      {canSetProxy && <button type="button" disabled={Boolean(busy)} onClick={() => { setShowProxyForm(v => !v); setFeedback(null) }}>
+        {t(showProxyForm ? 'accountHideProxyForm' : 'accountToggleProxyForm')}
+      </button>}
       <button type="button" disabled={Boolean(busy) || loading} onClick={refresh}>
         {t('accountRefresh')}
       </button>
@@ -303,6 +529,17 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
         {t(status?.source === 'env' ? 'accountClearStoredProfile' : 'accountSignOut')}
       </button>}
     </div>
+
+    {showUnconnectedSiteHint && <p className="tripo-dsh-guide-box" data-tone="info" role="note">
+      {t(siteRegion === 'cn' ? 'accountSiteGuideCn' : 'accountSiteGuideOv')}
+    </p>}
+
+    {showSwitchHint && <p className="tripo-dsh-guide-box" data-tone="info" role="status">
+      {t('accountSwitchRegionGuide', {
+        currentRegion: regionName(status.region),
+        targetRegion: regionName(siteRegion),
+      })}
+    </p>}
 
     {pending && <div className="tripo-dsh-device-box" role="status">
       <p>{t('accountDeviceWaiting', { minutes: Math.max(1, Math.round((pending.expires_in ?? 600) / 60)) })}</p>
@@ -333,14 +570,46 @@ function CreatorAccountSection({ accountApi: explicitAccountApi, preferredRegion
       </div>
     </form>}
 
+    {canSetProxy && showProxyForm && <form className="tripo-dsh-key-form" onSubmit={handleSaveProxy}>
+      <label>{t('accountProxyInputLabel')}
+        <input
+          type="text"
+          autoComplete="off"
+          spellCheck={false}
+          placeholder={t('accountProxyPlaceholder')}
+          value={proxyInput}
+          disabled={Boolean(busy)}
+          onChange={(event) => {
+            setProxyInput(event.target.value)
+            setProxyInputDirty(true)
+          }}
+        />
+      </label>
+      <div className="tripo-dsh-controls">
+        <button type="submit" disabled={Boolean(busy)}>
+          {t(busy === 'saveproxy' ? 'accountSavingProxy' : 'accountSaveProxy')}
+        </button>
+        {(status?.manualProxyUrl || proxyInput.trim()) && <button
+          type="button"
+          disabled={Boolean(busy)}
+          onClick={() => void applyProxyValue('')}
+        >
+          {t('accountResetProxy')}
+        </button>}
+      </div>
+    </form>}
+
     {feedback && <p role="status">{t(feedback)}</p>}
     {errorDetail && <p role="status">{errorDetail}</p>}
-    {!errorDetail && status?.error && <p role="status">{status.error}</p>}
+    {!errorDetail && diagnostic && <p className="tripo-dsh-guide-box" data-tone={diagnostic.tone} role="status">
+      {diagnostic.text}
+    </p>}
     <small className="tripo-dsh-muted">{t('accountBillingNotice')}</small>
   </section>
 }
 
-function CreatorSettings({ view, useSettings, saveSettings, startSession, accountApi, t }) {
+function CreatorSettings({ view, useSettings, saveSettings, startSession, accountApi, t: dshT }) {
+  const { t, lang, setLang } = useTripoTranslate(dshT)
   const settings = useSettings()
   const [draft, setDraft] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -359,6 +628,13 @@ function CreatorSettings({ view, useSettings, saveSettings, startSession, accoun
       return <span>{t('creatorSummaryConnected', {
         region: t(accountStatus.region === 'cn' ? 'creatorRegionCn' : 'creatorRegionOv'),
         balance: formatNumber(accountStatus.balance),
+        format: configuredFormat,
+      })}</span>
+    }
+    if (accountStatus?.maskedKey) {
+      const savedRegionLabel = t((accountStatus.region ?? configuredRegion) === 'cn' ? 'creatorRegionCn' : 'creatorRegionOv')
+      return <span>{t(accountStatus.errorCode === 'authInvalid' ? 'creatorSummaryInvalid' : 'creatorSummarySavedUnreachable', {
+        region: savedRegionLabel,
         format: configuredFormat,
       })}</span>
     }
@@ -392,7 +668,7 @@ function CreatorSettings({ view, useSettings, saveSettings, startSession, accoun
     }
   }
   return <div className="tripo-dsh-settings-stack">
-    <CreatorAccountSection accountApi={accountApi} preferredRegion={configuredRegion} t={t} />
+    <CreatorAccountSection accountApi={accountApi} preferredRegion={configuredRegion} t={t} lang={lang} setLang={setLang} />
     <section className="tripo-dsh-result" aria-label={t('creatorSettings')}>
       <h3>{t('creatorSettings')}</h3>
       {!ready ? <p role="status">{t(settings.status === 'loading' ? 'loading' : 'creatorSettingsUnavailable')}</p> : <form onSubmit={save}>
@@ -434,7 +710,8 @@ function CreatorSettings({ view, useSettings, saveSettings, startSession, accoun
   </div>
 }
 
-function ConnectionCard({ phase, block, t }) {
+function ConnectionCard({ phase, block, t: dshT }) {
+  const { t } = useTripoTranslate(dshT)
   if (phase !== 'result') return <p>{t('loading')}</p>
   const text = block.content?.find(item => item.type === 'text')?.text
   let result
@@ -453,15 +730,49 @@ function ConnectionCard({ phase, block, t }) {
   return <p>{t('creatorConnectionUnavailable')}</p>
 }
 
-function SignInToolCard({ phase, block, t }) {
+function extractSignInVerificationFromText(text) {
+  if (typeof text !== 'string' || !text.trim()) return null
+  const urlMatch = /https:\/\/developers\.tripo3d\.(?:com|ai)\/[^\s)]+/i.exec(text)
+  if (!urlMatch) return null
+  const url = urlMatch[0]
+  const region = url.includes('developers.tripo3d.com') ? 'cn' : 'ov'
+  if (!isRegionalVerificationUrl(url, region)) return null
+  const codeMatch = /verification code\s+([A-Z0-9-]{4,16})/i.exec(text) ?? /[?&]code=([A-Z0-9-]{4,16})/i.exec(text)
+  return { url, region, code: codeMatch ? codeMatch[1] : '' }
+}
+
+function SignInToolCard({ phase, block, t: dshT }) {
+  const { t } = useTripoTranslate(dshT)
+  const { status } = useTripoAccount()
+
   useEffect(() => {
     notifyTripoAccountChanged()
   }, [phase, block?.isError])
 
   if (phase !== 'result') return <p>{t('accountStartingSignIn')}</p>
   const text = block?.content?.find(item => item.type === 'text')?.text
-  if (block?.isError) return <p>{typeof text === 'string' && text.trim() ? text : t('accountSignInFailed')}</p>
-  return <p>{typeof text === 'string' && text.trim() ? text : t('accountSignedIn')}</p>
+  if (block?.isError) return <p>{t('accountSignInFailed')}</p>
+
+  const parsed = extractSignInVerificationFromText(text)
+  const regionName = (r) => t(r === 'cn' ? 'creatorRegionCn' : 'creatorRegionOv')
+  if (status?.connected && (!parsed || status.region === parsed.region) && !status.pendingLogin) {
+    return <p role="status">{t('signInCardConnected', {
+      region: regionName(status.region),
+      balance: formatNumber(status.balance),
+    })}</p>
+  }
+  if (parsed) {
+    return <div className="tripo-dsh-device-box" role="status">
+      <p>{t('signInCardWaiting', { region: regionName(parsed.region) })}</p>
+      <div className="tripo-dsh-controls">
+        <a className="tripo-dsh-link-btn" href={parsed.url} target="_blank" rel="noopener noreferrer">
+          {t('accountOpenVerifyUrl')}
+        </a>
+        {parsed.code && <code>{t('accountVerifyCode', { code: parsed.code })}</code>}
+      </div>
+    </div>
+  }
+  return <p>{t('accountSignedIn')}</p>
 }
 
 export function registerCreatorClient(ctx, namespace, getAccountApi) {

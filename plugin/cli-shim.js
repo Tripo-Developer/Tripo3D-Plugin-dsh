@@ -11,7 +11,7 @@ import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { resolveSystemProxyEnv } from './system-proxy.js'
+import { resolveEffectiveProxyInfo } from './system-proxy.js'
 
 const BUNDLED_CLI_PATH = fileURLToPath(new URL('./dist/tripo-cli.js', import.meta.url))
 
@@ -164,10 +164,14 @@ ensureSandboxedTripoHome()
 if (!process.env.TRIPO_CLIENT_APP) process.env.TRIPO_CLIENT_APP = 'deepseek'
 if (!process.env.TRIPO_DISTRIBUTION_CHANNEL) process.env.TRIPO_DISTRIBUTION_CHANNEL = 'deepseek_plugin'
 
+const hostManualProxy = process.env.DSH_TRIPO_PROXY
 delete process.env.DSH_TRIPO_API_KEY
 delete process.env.DSH_TRIPO_KEY_SOURCE
+delete process.env.DSH_TRIPO_PROXY
 
-const detectedProxyEnv = await resolveSystemProxyEnv(process.env)
+const { envOverlay: detectedProxyEnv } = await resolveEffectiveProxyInfo(process.env, {
+  ...(hostManualProxy ? { manualProxyUrl: hostManualProxy } : {}),
+})
 Object.assign(process.env, detectedProxyEnv)
 
 function resolveRawCli() {

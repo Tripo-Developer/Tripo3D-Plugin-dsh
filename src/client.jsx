@@ -11,7 +11,15 @@ import {
 import cube from './meshopt-cube.glb'
 import fox from './fox.glb'
 import { registerAssetLibrary } from './assets.jsx'
-import { notifyTripoAccountChanged, registerCreatorClient, setTripoAccountApi, useTripoAccount } from './creator.jsx'
+import {
+  notifyTripoAccountChanged,
+  registerCreatorClient,
+  resolveAccountBadgeInfo,
+  setTripoAccountApi,
+  TripoLangSwitch,
+  useTripoAccount,
+  useTripoTranslate,
+} from './creator.jsx'
 import { FullscreenApproval, ModelOperationForm, motionLabel, useTextureVersions } from './retexture.jsx'
 
 let viewerModule
@@ -293,7 +301,8 @@ function FilePreview({ path, readFile, t, documentLoad, comparisonView, modelCac
     : <p role="status">{t(result?.error ?? 'loading')}</p>
 }
 
-function DocumentModel({ content, resourceAddress, sessionId, readFile, scrollportRef, t }) {
+function DocumentModel({ content, resourceAddress, sessionId, readFile, scrollportRef, t: dshT }) {
+  const { t } = useTripoTranslate(dshT)
   const path = workspaceModelPath(resourceAddress, sessionId)
   useEffect(() => {
     if (!path && content.kind === 'renderer') content.failed()
@@ -333,21 +342,14 @@ function taskStatus(task, t) {
   return typeof task.progress === 'number' && task.status === 'running' ? `${label} · ${task.progress}%` : label
 }
 
-function WorkspaceAccountCapsule({ accountApi: explicitAccountApi, t }) {
+function WorkspaceAccountCapsule({ accountApi: explicitAccountApi, t, lang, setLang }) {
   const { loading, status, accountApi, refresh } = useTripoAccount(explicitAccountApi)
-  if (!accountApi) return null
+  if (!accountApi) return <TripoLangSwitch lang={lang} setLang={setLang} label={t('uiLangSwitchLabel')} />
   const topUpUrl = status?.topUpUrl ?? 'https://developers.tripo3d.ai'
-  const balanceText = typeof status?.balance === 'number' && Number.isFinite(status.balance)
-    ? status.balance.toLocaleString()
-    : '0'
+  const badge = resolveAccountBadgeInfo({ loading, status, t, variant: 'capsule' })
   return <div className="tripo-dsh-capsule-bar">
-    <span className="tripo-dsh-badge" data-connected={Boolean(status?.connected)}>
-      {status?.connected
-        ? t('capsuleCredits', {
-            region: t(status.region === 'cn' ? 'creatorRegionCn' : 'creatorRegionOv'),
-            balance: balanceText,
-          })
-        : t('capsuleNotConnected')}
+    <span className="tripo-dsh-badge" data-connected={badge.connected} data-state={badge.tone}>
+      {badge.label}
     </span>
     <a className="tripo-dsh-link-btn" href={topUpUrl} target="_blank" rel="noopener noreferrer">
       {t('capsuleTopUp')}
@@ -355,6 +357,7 @@ function WorkspaceAccountCapsule({ accountApi: explicitAccountApi, t }) {
     <button type="button" disabled={loading} onClick={refresh} title={t('accountRefresh')}>
       {t('assetRefresh')}
     </button>
+    <TripoLangSwitch lang={lang} setLang={setLang} label={t('uiLangSwitchLabel')} />
   </div>
 }
 
@@ -476,7 +479,8 @@ function AssetWorkspace({ task, sessionId, tab, textureApi, submitQuote, readFil
   </>
 }
 
-function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot, inputActions, useInput, readFile, textureApi, accountApi, t }) {
+function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot, inputActions, useInput, readFile, textureApi, accountApi, t: dshT }) {
+  const { t, lang, setLang } = useTripoTranslate(dshT)
   const { tab, sidebar } = useTabInfo()
   const [questionIds, setQuestionIds] = useState([])
   async function submitQuote(quoteId, signal) {
@@ -510,7 +514,7 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
   const panel = <section className="tripo-dsh-panel" aria-label="Tripo 3D">
     <div className="tripo-dsh-topbar">
       <h2>Tripo 3D</h2>
-      <WorkspaceAccountCapsule accountApi={accountApi} t={t} />
+      <WorkspaceAccountCapsule accountApi={accountApi} t={t} lang={lang} setLang={setLang} />
     </div>
     {ids.length === 0 ? <WorkspaceOnboarding sessionId={sessionId} tab={tab} inputActions={inputActions} useInput={useInput} t={t} /> : <>
       <div className="tripo-dsh-controls" aria-label={t('taskList')}>
@@ -540,7 +544,8 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
   </>
 }
 
-function ResultCard({ phase, block, sessionId, openTask, t }) {
+function ResultCard({ phase, block, sessionId, openTask, t: dshT }) {
+  const { t } = useTripoTranslate(dshT)
   const content = phase === 'result' && !block.isError ? block.content : undefined
   const ids = readDemoTaskIds(content)
   useEffect(() => {
@@ -570,7 +575,8 @@ function submitStatusMessage(content) {
   return 'submitNoTaskId'
 }
 
-function TaskCard({ phase, block, sessionId, openTask, inputActions, useInput, isSubmit, t }) {
+function TaskCard({ phase, block, sessionId, openTask, inputActions, useInput, isSubmit, t: dshT }) {
+  const { t } = useTripoTranslate(dshT)
   const content = phase === 'result' && !block.isError ? block.content : undefined
   const seq = content ? block.seq : undefined
   const card = readTaskReceipt(content)
@@ -594,14 +600,16 @@ function TaskCard({ phase, block, sessionId, openTask, inputActions, useInput, i
   </section>
 }
 
-function BatchTaskCard({ block, phase, ...props }) {
+function BatchTaskCard({ block, phase, t: dshT, ...props }) {
+  const { t } = useTripoTranslate(dshT)
   const receipts = phase === 'result' && !block.isError ? readBatchReceipts(block.content) : []
-  if (!receipts.length) return <p>{props.t(phase === 'result' ? 'taskFailed' : 'loading')}</p>
+  if (!receipts.length) return <p>{t(phase === 'result' ? 'taskFailed' : 'loading')}</p>
   return receipts.map(task => <TaskCard key={task.taskId} phase={phase}
-    block={{ ...block, content: [{ type: 'text', text: JSON.stringify(task) }] }} {...props} />)
+    block={{ ...block, content: [{ type: 'text', text: JSON.stringify(task) }] }} t={dshT} {...props} />)
 }
 
-function BatchSubmitCard({ block, phase, t, ...props }) {
+function BatchSubmitCard({ block, phase, t: dshT, ...props }) {
+  const { t } = useTripoTranslate(dshT)
   if (phase !== 'result') return <p>{t('loading')}</p>
   let result
   try {
@@ -619,14 +627,15 @@ function BatchSubmitCard({ block, phase, t, ...props }) {
       {result.tasks.map((item, i) => {
         const content = [{ type: 'text', text: JSON.stringify(item) }]
         return <li key={i}>{readTaskReceipt(content)
-          ? <TaskCard phase={phase} block={{ ...block, content }} t={t} {...props} />
+          ? <TaskCard phase={phase} block={{ ...block, content }} t={dshT} {...props} />
           : <p>{t(item?.status === 'notSubmitted' ? 'batch_notSubmitted' : 'submit_unknown')}</p>}</li>
       })}
     </ol>}
   </section>
 }
 
-function PassthroughCard({ block, phase, sessionId, openTask, t, ...props }) {
+function PassthroughCard({ block, phase, sessionId, openTask, t: dshT, ...props }) {
+  const { t } = useTripoTranslate(dshT)
   const content = phase === 'result' && !block.isError ? block.content : undefined
   const seq = content ? block.seq : undefined
   const text = block?.content?.find(part => part.type === 'text')?.text
@@ -663,7 +672,7 @@ function PassthroughCard({ block, phase, sessionId, openTask, t, ...props }) {
   if (receipts.length > 0) {
     return receipts.map(task => <TaskCard key={task.taskId} phase={phase}
       block={{ ...block, content: [{ type: 'text', text: JSON.stringify(task) }] }}
-      sessionId={sessionId} openTask={openTask} t={t} {...props} />)
+      sessionId={sessionId} openTask={openTask} t={dshT} {...props} />)
   }
   if (jobStarted) {
     const jobId = parsed.jobId ?? parsed.job_id
@@ -722,6 +731,14 @@ export async function apply(ctx) {
       .tripo-dsh-capsule-bar { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
       .tripo-dsh-badge { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; font-size: 12px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); color: var(--dsw-alias-label-secondary); }
       .tripo-dsh-badge[data-connected="true"] { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2ea043) 45%, transparent); color: var(--dsw-alias-label-primary); }
+      .tripo-dsh-badge[data-state="warning"] { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 55%, transparent); color: var(--dsw-alias-label-primary); }
+      .tripo-dsh-badge[data-state="error"] { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #cf222e) 55%, transparent); color: var(--dsw-alias-label-primary); }
+      .tripo-dsh-lang-switch { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); border-radius: 999px; }
+      .tripo-dsh-lang-switch .tripo-dsh-lang-btn { padding: 2px 7px; border: 0; border-radius: 999px; font-size: 11.5px; line-height: 1.35; opacity: 0.72; }
+      .tripo-dsh-lang-switch .tripo-dsh-lang-btn[aria-pressed="true"] { opacity: 1; font-weight: 600; background: color-mix(in srgb, var(--dsw-alias-link, #5472ff) 16%, transparent); }
+      .tripo-dsh-guide-box { margin: 8px 0; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); font-size: 12.5px; line-height: 1.5; color: var(--dsw-alias-label-secondary); }
+      .tripo-dsh-guide-box[data-tone="warning"] { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 55%, transparent); color: var(--dsw-alias-label-primary); }
+      .tripo-dsh-guide-box[data-tone="error"] { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #cf222e) 55%, transparent); color: var(--dsw-alias-label-primary); }
       .tripo-dsh-link-btn { display: inline-flex; align-items: center; padding: 5px 9px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); border-radius: 6px; color: inherit; text-decoration: none; font-size: 12.5px; }
       .tripo-dsh-link-btn:hover { border-color: var(--dsw-alias-link, #5472ff); }
       .tripo-dsh-settings-stack, .tripo-dsh-onboarding { display: flex; flex-direction: column; gap: 12px; }
@@ -832,9 +849,12 @@ export async function apply(ctx) {
   ctx.slots.inject(header, () => ctx.slots.register({
     name: header, id: tabId, locale: namespace,
     inject: (sessionId) => ({ openWorkspace: () => open(sessionId, []) }),
-  }, ({ openWorkspace, t }) => <span className="tripo-dsh-header">
-    <button type="button" title={t('openWorkspace')} onClick={openWorkspace}>Tripo 3D</button>
-  </span>))
+  }, ({ openWorkspace, t: dshT }) => {
+    const { t } = useTripoTranslate(dshT)
+    return <span className="tripo-dsh-header">
+      <button type="button" title={t('openWorkspace')} onClick={openWorkspace}>Tripo 3D</button>
+    </span>
+  }))
 
   const toolSlot = 'tool.call.toolview'
   ctx.slots.inject(toolSlot, () => ctx.slots.register({
