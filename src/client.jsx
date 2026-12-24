@@ -35,10 +35,22 @@ const tabId = '@vastai/tripo-dsh/workspace'
 const tabKind = 'tripo-workspace'
 const namespace = 'tripoWorkspace'
 const documentId = '@vastai/tripo-dsh/model'
-const empty = { ids: [], selected: undefined, tasks: new Map(), recoveryEpoch: 0 }
+const empty = {
+  ids: [],
+  selected: undefined,
+  tasks: new Map(),
+  jobs: [],
+  jobsById: new Map(),
+  jobsByCallId: new Map(),
+  jobsSig: '',
+  polling: false,
+  recoveryChecked: false,
+  recoveryEpoch: 0,
+}
 const sessions = new Map()
 const listeners = new Set()
 const autoOpenedTasks = new Set()
+const autoOpenedJobs = new Set()
 
 const ONBOARDING_SCENARIOS = [
   { id: 'character', titleKey: 'scenarioCharacterTitle', descKey: 'scenarioCharacterDesc', draftKey: 'scenarioCharacterDraft' },
@@ -74,7 +86,7 @@ function remember(sessionId, taskIds, taskId, receipt, recovered = false) {
     if (latest !== previous) tasks = new Map(tasks).set(key, latest)
   }
   if (ids.length === current.ids.length && selected === current.selected && tasks === current.tasks) return
-  const state = { ids, selected, tasks, recoveryEpoch: current.recoveryEpoch ?? 0 }
+  const state = { ...current, ids, selected, tasks }
   sessions.set(sessionId, state)
   try {
     const demoIds = ids.filter(isDemoTaskId)
@@ -82,6 +94,34 @@ function remember(sessionId, taskIds, taskId, receipt, recovered = false) {
   } catch {
     // Navigation remains available without persistence.
   }
+  for (const listener of listeners) listener()
+}
+
+function rememberLiveJobs(sessionId, liveJobs, polling) {
+  if (!sessionId) return
+  const list = Array.isArray(liveJobs) ? liveJobs : []
+  const sig = list.map(j => [
+    j.jobId, j.callId ?? '', j.taskId ?? '', j.status, j.stage,
+    j.progress ?? '', j.modelPath ?? '', j.creditsConsumed ?? '', j.fullAccessSpent ?? '', j.error ?? '',
+  ].join('|')).join(';;')
+  const current = workspaceFor(sessionId)
+  const nextPolling = Boolean(polling)
+  if (sig === (current.jobsSig ?? '') && current.polling === nextPolling && current.recoveryChecked) return
+  const jobsById = new Map()
+  const jobsByCallId = new Map()
+  for (const job of list) {
+    if (job?.jobId) jobsById.set(job.jobId, job)
+    if (job?.callId) jobsByCallId.set(job.callId, job)
+  }
+  sessions.set(sessionId, {
+    ...current,
+    jobs: list,
+    jobsById,
+    jobsByCallId,
+    jobsSig: sig,
+    polling: nextPolling,
+    recoveryChecked: true,
+  })
   for (const listener of listeners) listener()
 }
 
@@ -103,7 +143,7 @@ function insertDraftPrompt(inputActions, hasDraft, text) {
   return Boolean(inputActions.insertText(hasDraft ? `\n\n${text}\n\n` : text, { ...span, start: span.end }))
 }
 
-function SessionTaskRecovery({ sessionId, resume, openTask }) {
+function SessionTaskRecovery({ sessionId, resume, openTask, openWorkspace }) {
   const { tasks, recoveryEpoch } = useSyncExternalStore(subscribe, () => workspaceFor(sessionId))
   const pending = [...tasks.values()].filter(task => ['queued', 'running'].includes(task.status)).map(taskRecoveryKey).join(',')
   useEffect(() => {
@@ -111,24 +151,50 @@ function SessionTaskRecovery({ sessionId, resume, openTask }) {
     const { signal } = controller
     let timer
     let failures = 0
-    let warmupLeft = recoveryEpoch > 0 ? 5 : 0
+    let warmupLeft = recoveryEpoch > 0 ? 8 : 0
     async function refresh() {
-      let delay = 5000
+      let delay = 1000
       try {
         const reply = await resume(sessionId, signal)
         if (signal.aborted) return
         if (!reply.ok) throw new Error('Task recovery unavailable')
+        const liveJobs = Array.isArray(reply.value.jobs) ? reply.value.jobs : []
+        rememberLiveJobs(sessionId, liveJobs, reply.value.polling)
+        for (const job of liveJobs) {
+          const jobOpenKey = `${sessionId}/${job.jobId}`
+          if (['starting', 'uploading', 'queued', 'running', 'downloading'].includes(job.stage) && !autoOpenedJobs.has(jobOpenKey)) {
+            autoOpenedJobs.add(jobOpenKey)
+            if (job.taskId && job.region) {
+              openTask?.({
+                taskId: job.taskId,
+                region: job.region,
+                ...(job.profile ? { profile: job.profile } : {}),
+                status: job.status,
+                ...(typeof job.progress === 'number' ? { progress: job.progress } : {}),
+              })
+            } else {
+              openWorkspace?.()
+            }
+          }
+        }
         let sawTerminal = false
         for (const receipt of reply.value.tasks) {
-          const autoKey = `${sessionId}/${taskRecoveryKey(receipt)}`
-          const prevStatus = workspaceFor(sessionId).tasks.get(taskRecoveryKey(receipt))?.status
-          const hadModel = Boolean(workspaceFor(sessionId).tasks.get(taskRecoveryKey(receipt))?.modelPath)
+          const baseKey = taskRecoveryKey(receipt)
+          const autoStartKey = `${sessionId}/start/${baseKey}`
+          const autoModelKey = `${sessionId}/model/${baseKey}`
+          const prevEntry = workspaceFor(sessionId).tasks.get(baseKey)
+          const prevStatus = prevEntry?.status
+          const hadModel = Boolean(prevEntry?.modelPath)
           remember(sessionId, [receipt.taskId], undefined, receipt, true)
           if (receipt.status !== prevStatus && ['success', 'failed', 'cancelled'].includes(receipt.status)) {
             sawTerminal = true
           }
-          if (receipt.status === 'success' && receipt.modelPath && !hadModel && !autoOpenedTasks.has(autoKey)) {
-            autoOpenedTasks.add(autoKey)
+          if (['queued', 'running'].includes(receipt.status) && !autoOpenedTasks.has(autoStartKey)) {
+            autoOpenedTasks.add(autoStartKey)
+            openTask?.(receipt)
+          }
+          if (receipt.status === 'success' && receipt.modelPath && !hadModel && !autoOpenedTasks.has(autoModelKey)) {
+            autoOpenedTasks.add(autoModelKey)
             openTask?.(receipt)
           }
         }
@@ -137,18 +203,20 @@ function SessionTaskRecovery({ sessionId, resume, openTask }) {
         if (!reply.value.polling) {
           if (warmupLeft <= 0) return
           warmupLeft -= 1
-          delay = 2500
+          delay = 1000
         } else {
           warmupLeft = 0
+          delay = 1000
         }
       } catch {
         if (signal.aborted || ++failures > 2) return
+        delay = 2000
       }
       timer = setTimeout(refresh, delay)
     }
     void refresh()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [sessionId, resume, openTask, pending, recoveryEpoch])
+  }, [sessionId, resume, openTask, openWorkspace, pending, recoveryEpoch])
   return null
 }
 
@@ -265,15 +333,84 @@ function ModelPreview({ bytes, format, t, comparisonView }) {
   </>
 }
 
+const LARGE_MODEL_PROGRESS_THRESHOLD = 2 * 1024 * 1024
+
+function useWorkspaceImageBackdrop(readFile, imagePath) {
+  const [url, setUrl] = useState('')
+  useEffect(() => {
+    setUrl('')
+    if (!imagePath || typeof readFile !== 'function') {
+      return
+    }
+    const controller = new AbortController()
+    let objectUrl = ''
+    readFile(imagePath, {}, controller.signal).then((reply) => {
+      if (controller.signal.aborted || !reply?.ok || !(reply.value?.data instanceof Uint8Array)) return
+      const ext = imagePath.split('.').at(-1)?.toLowerCase()
+      const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg'
+      objectUrl = URL.createObjectURL(new Blob([reply.value.data], { type: mime }))
+      setUrl(objectUrl)
+    }).catch(() => {})
+    return () => {
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [readFile, imagePath])
+  return url
+}
+
+function resolveLiveStageLabel(job, task, t) {
+  const stage = job?.stage ?? (task?.status === 'queued' ? 'queued' : 'running')
+  const rawPct = typeof job?.progress === 'number' ? job.progress : typeof task?.progress === 'number' ? task.progress : null
+  const pct = typeof rawPct === 'number' ? Math.max(0, Math.min(100, Math.round(rawPct))) : null
+  if (stage === 'starting') return { text: t('liveStageStarting'), pct: null }
+  if (stage === 'uploading') return { text: t('liveStageUploading'), pct: null }
+  if (stage === 'downloading') return { text: t('liveStageDownloading'), pct: pct ?? 100, indeterminate: true }
+  if (stage === 'queued') return { text: t('liveStageQueued'), pct: null }
+  if (pct !== null && pct > 0) return { text: t('liveStageRunningPct', { pct }), pct }
+  return { text: t('liveStageRunning'), pct: null }
+}
+
+function LiveGenerationStage({ job, task, readFile, t }) {
+  const backdropUrl = useWorkspaceImageBackdrop(readFile, job?.inputImage)
+  const { text, pct, indeterminate } = resolveLiveStageLabel(job, task, t)
+  const title = job?.title || task?.taskId
+  const meta = [
+    job?.model,
+    typeof job?.estimatedCredits === 'number' ? t('liveEstimatedCredits', { credits: job.estimatedCredits }) : null,
+    job?.fullAccess && typeof job?.fullAccessSpent !== 'number' ? t('liveFullAccessDirect') : null,
+  ].filter(Boolean)
+  const showDeterminate = !indeterminate && typeof pct === 'number' && pct > 0
+  return <div className="tripo-dsh-live-stage" role="status">
+    {backdropUrl && <img className="tripo-dsh-live-backdrop" src={backdropUrl} alt="" draggable={false} />}
+    <div className="tripo-dsh-live-overlay">
+      {backdropUrl && <img className="tripo-dsh-live-thumb" src={backdropUrl} alt="" draggable={false} />}
+      {title && <strong className="tripo-dsh-live-title">{title}</strong>}
+      {meta.length > 0 && <div className="tripo-dsh-meta-pills">
+        {meta.map((item, idx) => <span key={idx} className="tripo-dsh-meta-pill">{item}</span>)}
+      </div>}
+      <p className="tripo-dsh-live-status">{text}</p>
+      <div className="tripo-dsh-progress-track" data-indeterminate={!showDeterminate}>
+        <span className="tripo-dsh-progress-fill" style={showDeterminate ? { width: `${pct}%` } : undefined} />
+      </div>
+      <small className="tripo-dsh-live-hint">{t('liveNonBlockingHint')}</small>
+    </div>
+  </div>
+}
+
 function FilePreview({ path, readFile, t, documentLoad, comparisonView, modelCache }) {
   const [result, setResult] = useState(() => modelCache?.get(path) ?? null)
+  const [loadBytes, setLoadBytes] = useState(null)
   const format = path?.split('.').at(-1)?.toLowerCase()
   useEffect(() => {
+    setLoadBytes(null)
     if (modelCache?.get(path)?.bytes.byteLength) return
     const controller = new AbortController()
     async function load() {
       try {
-        const reply = await readWorkspaceModel(readFile, path, controller.signal)
+        const reply = await readWorkspaceModel(readFile, path, controller.signal, (loaded, total) => {
+          if (!controller.signal.aborted) setLoadBytes([loaded, total])
+        })
         if (controller.signal.aborted) return
         if (reply.ok && reply.value.data instanceof Uint8Array) {
           const model = { bytes: reply.value.data }
@@ -297,8 +434,23 @@ function FilePreview({ path, readFile, t, documentLoad, comparisonView, modelCac
     void load()
     return () => controller.abort()
   }, [path, readFile, modelCache])
-  return result?.bytes ? <ModelPreview bytes={result.bytes} format={format} t={t} comparisonView={comparisonView} />
-    : <p role="status">{t(result?.error ?? 'loading')}</p>
+  if (result?.bytes) {
+    return <ModelPreview bytes={result.bytes} format={format} t={t} comparisonView={comparisonView} />
+  }
+  if (!result?.error && loadBytes && loadBytes[1] > LARGE_MODEL_PROGRESS_THRESHOLD) {
+    const loadedMb = (loadBytes[0] / (1024 * 1024)).toFixed(1)
+    const totalMb = (loadBytes[1] / (1024 * 1024)).toFixed(1)
+    const pct = Math.min(100, Math.max(0, Math.round((loadBytes[0] / loadBytes[1]) * 100)))
+    return <div className="tripo-dsh-live-stage" role="status">
+      <div className="tripo-dsh-live-overlay">
+        <p className="tripo-dsh-live-status">{t('loadingModelBytes', { loadedMb, totalMb, pct })}</p>
+        <div className="tripo-dsh-progress-track" data-indeterminate="false">
+          <span className="tripo-dsh-progress-fill" style={{ width: `${pct}%` }} />
+        </div>
+      </div>
+    </div>
+  }
+  return <p role="status">{t(result?.error ?? 'loading')}</p>
 }
 
 function DocumentModel({ content, resourceAddress, sessionId, readFile, scrollportRef, t: dshT }) {
@@ -393,7 +545,7 @@ function WorkspaceOnboarding({ sessionId, tab, inputActions, useInput, t }) {
   </div>
 }
 
-function AssetWorkspace({ task, sessionId, tab, textureApi, submitQuote, readFile, inputActions, useInput, t }) {
+function AssetWorkspace({ task, liveJob, sessionId, tab, textureApi, submitQuote, readFile, inputActions, useInput, t }) {
   const [revision, setRevision] = useState(0)
   const [versionId, setVersionId] = useState('')
   const [preview, setPreview] = useState(null)
@@ -401,7 +553,9 @@ function AssetWorkspace({ task, sessionId, tab, textureApi, submitQuote, readFil
   const view = useRef(null)
   const [modelCache] = useState(() => new Map())
   const group = useTextureVersions(textureApi, sessionId, task, revision, versionId)
-  const source = group.source ?? task
+  const source = group.source
+    ? (group.source.taskId === task.taskId ? latestTaskReceipt(group.source, task, true) : group.source)
+    : task
   const child = group.versions.find(v => v.taskId === (versionId || task.taskId)) ?? (versionId ? undefined : group.versions.at(-1))
   const downloadedVersion = id => group.versions.find(v => v.taskId === id && v.modelPath)
   const active = downloadedVersion(preview?.id) ?? downloadedVersion(preview?.previousId) ?? source
@@ -447,12 +601,19 @@ function AssetWorkspace({ task, sessionId, tab, textureApi, submitQuote, readFil
         <button type="button" aria-pressed={active === child} disabled={!child.modelPath}
           onClick={() => showVersion(child.taskId)}>{versionLabel(child)}</button>
       </div>
-      {!child.modelPath && <p role="status">{t(child.operation === 'retarget' ? 'motionChildStatus' : child.operation === 'rig' ? 'rigChildStatus' : 'textureChildStatus',
-        { id: child.taskId, status: taskStatus(child, t) })}</p>}
+      {!child.modelPath && <>
+        <p role="status">{t(child.operation === 'retarget' ? 'motionChildStatus' : child.operation === 'rig' ? 'rigChildStatus' : 'textureChildStatus',
+          { id: child.taskId, status: taskStatus(child, t) })}</p>
+        {['queued', 'running'].includes(child.status) && <div className="tripo-dsh-progress-track" data-indeterminate={!(typeof child.progress === 'number' && child.progress > 0)}>
+          <span className="tripo-dsh-progress-fill" style={typeof child.progress === 'number' && child.progress > 0 ? { width: `${child.progress}%` } : undefined} />
+        </div>}
+      </>}
       {child.errorCode && <p>{t(`error_${child.errorCode}`)}</p>}
     </section>}
     {(group.readFailed || child && (!child.modelPath || (child.operation !== 'retarget' && !source.modelPath))) && <button type="button"
       onClick={() => setRevision(r => r + 1)}>{t('textureRefresh')}</button>}
+    {tab.visible && !active.modelPath && (['queued', 'running'].includes(active.status) || liveJob?.stage === 'downloading') &&
+      <LiveGenerationStage job={liveJob} task={active} readFile={readFile} t={t} />}
     {tab.visible && active.modelPath && <FilePreview key={active.modelPath} path={active.modelPath}
       readFile={readFile} t={t} comparisonView={active.operation === 'rig' || active.operation === 'retarget' ? undefined : view} modelCache={modelCache} />}
     {textureApi && active.status === 'success' && active.operation === 'rig' && <details className="tripo-dsh-rigging">
@@ -492,13 +653,17 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
       setQuestionIds(ids => ids.filter(id => id !== questionId))
     }
   }
-  const { ids, selected, tasks } = useSyncExternalStore(subscribe, () => workspaceFor(sessionId))
+  const { ids, selected, tasks, jobs } = useSyncExternalStore(subscribe, () => workspaceFor(sessionId))
   const params = tab.navigation?.params
   const requested = params?.taskKey ?? ids.find(id => (tasks.get(id)?.taskId ?? id) === params?.taskId)
   const selectedKey = ids.includes(requested) ? requested : selected ?? ids[0]
   const task = tasks.get(selectedKey)
   const taskId = task?.taskId ?? selectedKey
   const animated = taskId === 'demo-mesh-b'
+  const activeStartingJob = (jobs ?? []).find(j => !j.taskId && ['starting', 'uploading', 'queued', 'running', 'downloading'].includes(j.stage))
+  const matchedLiveJob = task?.taskId
+    ? (jobs ?? []).find(j => j.taskId && j.taskId.toLowerCase() === task.taskId.toLowerCase())
+    : undefined
   useEffect(() => {
     if (!textureApi) return
     const controller = new AbortController()
@@ -516,7 +681,9 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
       <h2>Tripo 3D</h2>
       <WorkspaceAccountCapsule accountApi={accountApi} t={t} lang={lang} setLang={setLang} />
     </div>
-    {ids.length === 0 ? <WorkspaceOnboarding sessionId={sessionId} tab={tab} inputActions={inputActions} useInput={useInput} t={t} /> : <>
+    {ids.length === 0 ? (activeStartingJob
+      ? <LiveGenerationStage job={activeStartingJob} readFile={readFile} t={t} />
+      : <WorkspaceOnboarding sessionId={sessionId} tab={tab} inputActions={inputActions} useInput={useInput} t={t} />) : <>
       <div className="tripo-dsh-controls" aria-label={t('taskList')}>
         {ids.map(key => {
           const entry = tasks.get(key)
@@ -528,7 +695,7 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
           }}>{isDemoTaskId(id) ? t(id) : id}{repeated && ` · ${entry.region} · ${entry.profile ?? t('defaultProfile')}`}</button>
         })}
       </div>
-      {task ? <AssetWorkspace key={`${sessionId}/${selectedKey}`} task={task} sessionId={sessionId} tab={tab} textureApi={textureApi} submitQuote={submitQuote}
+      {task ? <AssetWorkspace key={`${sessionId}/${selectedKey}`} task={task} liveJob={matchedLiveJob} sessionId={sessionId} tab={tab} textureApi={textureApi} submitQuote={submitQuote}
         readFile={readFile} t={t} inputActions={inputActions} useInput={useInput} /> : <>
         <strong>{t(taskId)}</strong>
         <p>{taskId} · {t(animated ? 'animatedDemoStatus' : 'demoStatus')}</p>
@@ -634,7 +801,14 @@ function BatchSubmitCard({ block, phase, t: dshT, ...props }) {
   </section>
 }
 
-function PassthroughCard({ block, phase, sessionId, openTask, t: dshT, ...props }) {
+function FullAccessNotice({ fullAccess, fullAccessSpent, t }) {
+  if (!fullAccess || typeof fullAccessSpent !== 'number') return null
+  return <div className="tripo-dsh-guide-box" data-tone="warning" role="status">
+    {t('liveFullAccessMilestone', { count: fullAccessSpent })}
+  </div>
+}
+
+function PassthroughCard({ block, phase, callId: directCallId, sessionId, openTask, openWorkspace, t: dshT, ...props }) {
   const { t } = useTripoTranslate(dshT)
   const content = phase === 'result' && !block.isError ? block.content : undefined
   const seq = content ? block.seq : undefined
@@ -649,34 +823,152 @@ function PassthroughCard({ block, phase, sessionId, openTask, t: dshT, ...props 
     }
   }
   const jobStarted = parsed?.status === 'started'
+  const jobId = parsed?.jobId ?? parsed?.job_id
+  const resolvedCallId = directCallId ?? block?.call?.callId ?? block?.toolCallId
+  const pokedKeyRef = useRef('')
+  const { tasks, jobsById, jobsByCallId, polling, recoveryChecked } = useSyncExternalStore(subscribe, () => workspaceFor(sessionId))
+  const liveJob = (jobId && jobsById?.get(jobId)) || (resolvedCallId && jobsByCallId?.get(resolvedCallId)) || null
+  const recoveredByJobOrCall = !liveJob && (jobId || resolvedCallId)
+    ? [...tasks.values()].find(item => (jobId && item.jobId === jobId) || (resolvedCallId && item.callId === resolvedCallId))
+    : null
+  const liveTask = liveJob?.taskId && liveJob?.region
+    ? (tasks.get(taskRecoveryKey(liveJob)) ?? {
+        taskId: liveJob.taskId,
+        region: liveJob.region,
+        ...(liveJob.profile ? { profile: liveJob.profile } : {}),
+        status: liveJob.status,
+        ...(typeof liveJob.progress === 'number' ? { progress: liveJob.progress } : {}),
+        ...(liveJob.modelPath ? { modelPath: liveJob.modelPath } : {}),
+      })
+    : recoveredByJobOrCall
+  const fullAccess = Boolean(liveJob?.fullAccess ?? parsed?.fullAccess)
+  const fullAccessSpent = liveJob?.fullAccessSpent ?? parsed?.fullAccessSpent
 
   useEffect(() => {
     if (phase !== 'result' || jobStarted) {
-      pokeRecovery(sessionId)
+      const pokeKey = `${phase}:${jobId ?? ''}:${resolvedCallId ?? ''}`
+      if (pokedKeyRef.current !== pokeKey) {
+        pokedKeyRef.current = pokeKey
+        pokeRecovery(sessionId)
+      }
       if (phase === 'result') notifyTripoAccountChanged()
       return
     }
     notifyTripoAccountChanged()
     for (const receipt of readPassthroughReceipts(content)) {
-      const autoKey = `${sessionId}/${taskRecoveryKey(receipt)}`
-      const hadModel = Boolean(workspaceFor(sessionId).tasks.get(taskRecoveryKey(receipt))?.modelPath)
+      const baseKey = taskRecoveryKey(receipt)
+      const autoModelKey = `${sessionId}/model/${baseKey}`
+      const hadModel = Boolean(workspaceFor(sessionId).tasks.get(baseKey)?.modelPath)
       remember(sessionId, [receipt.taskId], undefined, { ...receipt, seq })
-      if (receipt.status === 'success' && receipt.modelPath && !hadModel && !autoOpenedTasks.has(autoKey)) {
-        autoOpenedTasks.add(autoKey)
+      if (receipt.status === 'success' && receipt.modelPath && !hadModel && !autoOpenedTasks.has(autoModelKey)) {
+        autoOpenedTasks.add(autoModelKey)
         openTask?.({ ...receipt, seq })
       }
     }
   }, [phase, jobStarted, content, seq, sessionId, openTask])
 
-  if (phase !== 'result') return <p>{t('loading')}</p>
+  if (phase !== 'result') {
+    return <section className="tripo-dsh-result tripo-dsh-job-card" role="status">
+      <div className="tripo-dsh-job-head">
+        <strong>Tripo 3D</strong>
+        <small>{t('toolPreparing')}</small>
+      </div>
+      <div className="tripo-dsh-progress-track" data-indeterminate="true">
+        <span className="tripo-dsh-progress-fill" />
+      </div>
+    </section>
+  }
   if (receipts.length > 0) {
-    return receipts.map(task => <TaskCard key={task.taskId} phase={phase}
-      block={{ ...block, content: [{ type: 'text', text: JSON.stringify(task) }] }}
-      sessionId={sessionId} openTask={openTask} t={dshT} {...props} />)
+    return <>
+      <FullAccessNotice fullAccess={fullAccess} fullAccessSpent={fullAccessSpent} t={t} />
+      {receipts.map(task => <TaskCard key={task.taskId} phase={phase}
+        block={{ ...block, content: [{ type: 'text', text: JSON.stringify(task) }] }}
+        sessionId={sessionId} openTask={openTask} t={dshT} {...props} />)}
+    </>
+  }
+  if (jobStarted && liveTask && ['success', 'failed', 'cancelled', 'banned', 'expired'].includes(liveTask.status)) {
+    const consumed = liveJob?.creditsConsumed
+    return <>
+      <FullAccessNotice fullAccess={fullAccess} fullAccessSpent={fullAccessSpent} t={t} />
+      {typeof consumed === 'number' && <div className="tripo-dsh-meta-pills">
+        <span className="tripo-dsh-meta-pill">{t('liveConsumedCredits', { credits: consumed })}</span>
+      </div>}
+      <TaskCard phase={phase}
+        block={{ ...block, content: [{ type: 'text', text: JSON.stringify(liveTask) }] }}
+        sessionId={sessionId} openTask={openTask} t={dshT} {...props} />
+    </>
+  }
+  if (jobStarted && liveJob?.stage === 'completed') {
+    const consumed = liveJob?.creditsConsumed
+    return <section className="tripo-dsh-result tripo-dsh-job-card" role="status">
+      <div className="tripo-dsh-job-head">
+        <strong>{liveJob.title || parsed?.title || 'Tripo 3D'}</strong>
+        <small>{t('status_success')}</small>
+      </div>
+      <FullAccessNotice fullAccess={fullAccess} fullAccessSpent={fullAccessSpent} t={t} />
+      {typeof consumed === 'number' && <div className="tripo-dsh-meta-pills">
+        <span className="tripo-dsh-meta-pill">{t('liveConsumedCredits', { credits: consumed })}</span>
+      </div>}
+    </section>
+  }
+  if (jobStarted && (liveJob?.status === 'failed' || liveJob?.status === 'cancelled')) {
+    const isCancelled = liveJob.status === 'cancelled'
+    const statusKey = isCancelled ? 'status_cancelled' : 'status_failed'
+    const detail = isCancelled ? t('liveCancelledKeepRunning') : liveJob.error
+    return <section className="tripo-dsh-result tripo-dsh-job-card" role="alert">
+      <div className="tripo-dsh-job-head">
+        <strong>{liveJob.title || parsed?.title || 'Tripo 3D'}</strong>
+        <small>{t(statusKey)}</small>
+      </div>
+      {detail && <p>{detail}</p>}
+    </section>
+  }
+  if (jobStarted && !liveJob && !liveTask && !polling && recoveryChecked) {
+    const settledTitle = parsed?.title || parsed?.command || 'Tripo 3D'
+    return <section className="tripo-dsh-result tripo-dsh-job-card" role="status">
+      <div className="tripo-dsh-job-head">
+        <strong>{settledTitle}</strong>
+        <small>{t('liveHistoricalSettled')}</small>
+      </div>
+      <FullAccessNotice fullAccess={fullAccess} fullAccessSpent={fullAccessSpent} t={t} />
+      <div className="tripo-dsh-task">
+        <small className="tripo-dsh-muted">{jobId ? String(jobId) : ''}</small>
+        <button type="button" onClick={() => openWorkspace?.()}>{t('view')}</button>
+      </div>
+    </section>
   }
   if (jobStarted) {
-    const jobId = parsed.jobId ?? parsed.job_id
-    return <p role="status">{t('status_running')}{jobId ? ` · ${jobId}` : ''}</p>
+    const stageInfo = resolveLiveStageLabel(liveJob, liveTask, t)
+    const showDeterminate = !stageInfo.indeterminate && typeof stageInfo.pct === 'number' && stageInfo.pct > 0
+    const title = liveJob?.title || parsed?.title || parsed?.command || 'Tripo 3D'
+    const model = liveJob?.model || parsed?.model
+    const est = liveJob?.estimatedCredits ?? parsed?.estimatedCredits
+    const pills = [
+      model,
+      typeof est === 'number' ? t('liveEstimatedCredits', { credits: est }) : null,
+      fullAccess && typeof fullAccessSpent !== 'number' ? t('liveFullAccessDirect') : null,
+      liveTask?.taskId ? liveTask.taskId.slice(0, 8) : (jobId ? String(jobId) : null),
+    ].filter(Boolean)
+    return <section className="tripo-dsh-result tripo-dsh-job-card" role="status">
+      <div className="tripo-dsh-job-head">
+        <strong>{title}</strong>
+        <small>{stageInfo.text}</small>
+      </div>
+      {pills.length > 0 && <div className="tripo-dsh-meta-pills">
+        {pills.map((item, idx) => <span key={idx} className="tripo-dsh-meta-pill">{item}</span>)}
+      </div>}
+      <FullAccessNotice fullAccess={fullAccess} fullAccessSpent={fullAccessSpent} t={t} />
+      <div className="tripo-dsh-progress-track" data-indeterminate={!showDeterminate}>
+        <span className="tripo-dsh-progress-fill" style={showDeterminate ? { width: `${stageInfo.pct}%` } : undefined} />
+      </div>
+      <div className="tripo-dsh-task">
+        <small className="tripo-dsh-muted">{t('liveNonBlockingHint')}</small>
+        <button type="button" onClick={() => (liveTask ? openTask?.(liveTask) : openWorkspace?.())}>{t('view')}</button>
+      </div>
+    </section>
+  }
+  if (parsed?.status === 'cancelled') {
+    return <p role="status">{t('submit_cancelled')}</p>
   }
   if (typeof text === 'string' && text.trim()) {
     return <pre className="tripo-dsh-raw">{text}</pre>
@@ -706,6 +998,7 @@ export async function apply(ctx) {
     sessions.clear()
     listeners.clear()
     autoOpenedTasks.clear()
+    autoOpenedJobs.clear()
     setTripoAccountApi(undefined)
   })
   ctx.effect(() => ctx.locale.register(namespace, { en: en.workspace, zh: zh.workspace }))
@@ -757,6 +1050,24 @@ export async function apply(ctx) {
       .tripo-dsh-panel p { margin: 8px 0 12px; color: var(--dsw-alias-label-secondary); }
       .tripo-dsh-canvas { width: 100%; height: clamp(160px, 42vh, 480px); background: #202632; border-radius: 8px; overflow: hidden; }
       .tripo-dsh-canvas[data-play-mode="true"]:focus-within { outline: 2px solid var(--dsw-alias-link, #5472ff); outline-offset: 2px; }
+      .tripo-dsh-live-stage { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; min-height: clamp(170px, 34vh, 320px); padding: 18px; box-sizing: border-box; background: #202632; color: #eef2f8; border-radius: 8px; overflow: hidden; margin-bottom: 12px; }
+      .tripo-dsh-live-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; filter: blur(12px) brightness(0.42); transform: scale(1.08); pointer-events: none; }
+      .tripo-dsh-live-overlay { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; gap: 8px; width: min(100%, 360px); text-align: center; }
+      .tripo-dsh-live-thumb { width: 58px; height: 58px; object-fit: cover; border-radius: 8px; border: 1px solid rgb(255 255 255 / 22%); box-shadow: 0 4px 14px rgb(0 0 0 / 28%); }
+      .tripo-dsh-live-title { font-size: 14px; color: #fff; word-break: break-word; }
+      .tripo-dsh-panel .tripo-dsh-live-status { margin: 0; font-size: 13px; color: #e2e8f5; }
+      .tripo-dsh-live-hint { font-size: 11.5px; line-height: 1.4; color: #b8c3d9; }
+      .tripo-dsh-job-card { display: flex; flex-direction: column; gap: 8px; }
+      .tripo-dsh-job-head { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+      .tripo-dsh-job-head small { color: var(--dsw-alias-label-secondary); }
+      .tripo-dsh-meta-pills { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+      .tripo-dsh-meta-pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; border: 1px solid var(--dsw-alias-label-quaternary, #8886); color: var(--dsw-alias-label-secondary); }
+      .tripo-dsh-live-stage .tripo-dsh-meta-pill { border-color: rgb(255 255 255 / 22%); color: #d8e1f2; }
+      .tripo-dsh-progress-track { position: relative; width: 100%; height: 6px; border-radius: 999px; background: color-mix(in srgb, var(--dsw-alias-label-quaternary, #8886) 55%, transparent); overflow: hidden; }
+      .tripo-dsh-live-stage .tripo-dsh-progress-track { background: rgb(255 255 255 / 16%); }
+      .tripo-dsh-progress-fill { display: block; height: 100%; border-radius: 999px; background: var(--dsw-alias-link, #5472ff); transition: width 260ms ease; }
+      @keyframes tripo-dsh-indeterminate { 0% { transform: translateX(-100%); } 100% { transform: translateX(260%); } }
+      .tripo-dsh-progress-track[data-indeterminate="true"] .tripo-dsh-progress-fill { width: 38%; animation: tripo-dsh-indeterminate 1.35s ease-in-out infinite; }
       .tripo-dsh-controls, .tripo-dsh-task { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
       .tripo-dsh-controls { margin-bottom: 12px; }
       .tripo-dsh-task { justify-content: space-between; margin-top: 8px; }
@@ -786,7 +1097,8 @@ export async function apply(ctx) {
   })
 
   const open = (sessionId, taskIds, taskId, receipt) => {
-    if (ctx.sidebarRight.mounted.getSnapshot() !== sessionId) return
+    const mounted = ctx.sidebarRight.mounted?.getSnapshot?.()
+    if (mounted && mounted !== sessionId) return
     remember(sessionId, taskIds, taskId, receipt)
     const state = workspaceFor(sessionId)
     const key = receipt ? taskRecoveryKey(receipt) : taskId ?? state.selected
@@ -844,6 +1156,7 @@ export async function apply(ctx) {
         sessionId,
         resume,
         openTask: receipt => open(sessionId, [receipt.taskId], receipt.taskId, receipt),
+        openWorkspace: () => open(sessionId, []),
       }),
     }, SessionTaskRecovery))
   })
@@ -869,6 +1182,7 @@ export async function apply(ctx) {
       inject: (sessionId) => ({
         sessionId,
         openTask: (task) => open(sessionId, [task.taskId], task.taskId, task),
+        openWorkspace: () => open(sessionId, []),
         isSubmit: key === submitToolName,
       }),
     }, Card))

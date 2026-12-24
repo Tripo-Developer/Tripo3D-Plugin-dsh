@@ -6,9 +6,11 @@ import { join, resolve } from 'node:path'
 import test from 'node:test'
 import { promisify } from 'node:util'
 import { registerAccountRemote } from '../plugin/account.js'
+import { Config, buildTripoComposeText, registerCreatorPrompt } from '../plugin/creator.js'
 import { apply as applyPlugin } from '../plugin/index.js'
-import { disposeAllTripoJobs, extractObservedTaskIds, extractProgressSummary, hasActiveTripoJobs, startTripoCliJob } from '../plugin/jobs.js'
-import { classifyTripoArgs, createTripoService, prepareTripoArgs, registerTripoInspect, registerTripoPassthrough } from '../plugin/service.js'
+import { disposeAllTripoJobs, extractObservedTaskIds, extractProgressDetails, extractProgressSummary, hasActiveTripoJobs, listSessionTripoJobs, startTripoCliJob } from '../plugin/jobs.js'
+import { registerTaskRecovery, registerTaskRecoveryRemote } from '../plugin/resume.js'
+import { classifyTripoArgs, clearFullAccessSpend, createTripoService, prepareTripoArgs, registerTripoInspect, registerTripoPassthrough } from '../plugin/service.js'
 import {
   disposeHostSignIns,
   getPendingSignIn,
@@ -36,7 +38,7 @@ import {
 } from '../plugin/system-proxy.js'
 import { atomicRenameWithRetry, extractCliError, formatTripoShellCommand, longCommandTimeoutMs, runTripo, verifyWorkspaceRegularFile } from '../plugin/task.js'
 import { findTextureSource } from '../plugin/versions.js'
-import { accountEndpoints, isRegionalVerificationUrl, passthroughToolName, workspaceGlbPath, workspaceModelPath } from '../plugin/workspace.js'
+import { accountEndpoints, isRegionalVerificationUrl, parseLiveJobSnapshot, passthroughToolName, readWorkspaceModel, taskRecoveryEndpoint, workspaceGlbPath, workspaceModelPath } from '../plugin/workspace.js'
 
 const execFileAsync = promisify(execFile)
 const ROOT = resolve(import.meta.dirname, '..')
@@ -1456,4 +1458,289 @@ test('v0.3.4 regressions: manual proxy hosting + redaction, networkUnreachable v
   for (const key of Object.keys(zhWs)) {
     assert.deepEqual(extractPlaceholders(zhWs[key]), extractPlaceholders(enWs[key]), `placeholder mismatch on workspace.${key}`)
   }
+})
+
+test('v0.3.6 regressions: tripo:compose prompt, parallel preflight, Full access milestones & rollback, live job progress stream, single-file task recovery, and byte-progress callback', async (t) => {
+  const ws = await realpath(await mkdtemp(join(tmpdir(), 'tripo-v036-test-')))
+  t.after(async () => {
+    disposeAllTripoJobs()
+    clearFullAccessSpend()
+    await rm(ws, { recursive: true, force: true })
+  })
+  clearFullAccessSpend()
+  await writeFile(join(ws, 'concept.png'), 'PNG-mock')
+  const outDir = join(ws, 'tripo-out', `oak-chest-${SAMPLE_TASK_ID.slice(0, 8)}`)
+  await mkdir(outDir, { recursive: true })
+  await writeFile(join(outDir, 'model.glb'), 'glTF-mock')
+
+  // 1. tripo:compose section registers non-blocking native tool & tripo-p2 default guidance, and gates on visible tools
+  const sections = []
+  const cfg = Config({ defaultRegion: 'cn', exportFormat: 'GLB' })
+  registerCreatorPrompt({
+    effect: (fn) => fn(),
+    tools: { definitions: (_scope, toolSet) => (toolSet === 'empty' ? [{ name: 'bash' }] : [{ name: 'tripo' }]) },
+    systemPrompt: {
+      variable: () => {},
+      section: (sec) => sections.push(sec),
+    },
+  }, cfg)
+  assert.equal(sections.length, 1)
+  assert.equal(sections[0].name, 'tripo:compose')
+  const composeActive = sections[0].text({ scope: {}, toolSet: 'default' })
+  assert.match(composeActive, /status: "started"/)
+  assert.match(composeActive, /--model tripo-p2 -p pbr=false/)
+  assert.match(composeActive, /`smart_low_poly` on `tripo-v3\.1`/)
+  assert.equal(sections[0].text({ scope: {}, toolSet: 'empty' }), '')
+  assert.ok(buildTripoComposeText({}, cfg).includes('default region = `cn`'))
+
+  // 2. readWorkspaceModel emits byte-level progress (0 -> chunk1 -> total)
+  const byteEvents = []
+  const readSignal = new AbortController().signal
+  const modelReply = await readWorkspaceModel(async (_p, opts) => {
+    if (!opts.range) return { ok: false, error: { code: 'workspace-file/too-large' } }
+    if (opts.range.offset === 0) {
+      return { ok: true, value: { data: new Uint8Array([10, 20, 30]), offset: 0, bytes: 5, version: 'v1', eof: false } }
+    }
+    return { ok: true, value: { data: new Uint8Array([40, 50]), offset: 3, bytes: 5, version: 'v1', eof: true } }
+  }, 'tripo-out/big.glb', readSignal, (loaded, total) => byteEvents.push([loaded, total]))
+  assert.equal(modelReply.ok, true)
+  assert.deepEqual(byteEvents, [[0, 5], [3, 5], [5, 5]])
+
+  // 3. Deterministic parallel preflight concurrency + Full access milestone rollback on failure + live job stream + single-file recovery preserving modelPath/jobId/callId
+  let stderrStream = ''
+  let releaseCliRun
+  let cliShouldFail = true
+  let fullAccessEnabled = true
+  let approvalCalls = 0
+  let questionCalls = 0
+  let activePreflightCount = 0
+  let maxConcurrentPreflight = 0
+  let billedCredits = 110
+  const sessionObj = {
+    id: 'sess-v036',
+    seq: 1,
+    header: { id: 'sess-v036', cwd: ws, origin: 'user' },
+    isOwnSeq: () => true,
+    snapshotEvents: () => [],
+  }
+  const agentObj = { session: sessionObj }
+
+  const tools = new Map()
+  let remoteRecovery
+  const ctx = {
+    on() {},
+    effect() {},
+    provide: (_k, v) => { remoteRecovery = v },
+    typert: { register() {} },
+    sessionController: { async resolveAgent() { return { agent: agentObj } } },
+    tools: { register: (tool) => tools.set(tool.name, tool) },
+    sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access', workspaceRoot: ws }) },
+    permissionPresets: {
+      current: () => (fullAccessEnabled ? 'full-access' : 'custom'),
+      resolve: (id) => (id === 'full-access'
+        ? { sandbox: 'danger-full-access', approval: 'never' }
+        : { sandbox: 'danger-full-access', approval: 'on-request' }),
+    },
+    workingDirectory: { get: () => ws },
+    shellEnv: { collect: () => ({ DSH_HOME: ws }) },
+    approval: {
+      async request() {
+        approvalCalls += 1
+        return 'allowed-once'
+      },
+    },
+    userQuestions: {
+      async ask(req) {
+        questionCalls += 1
+        return { answers: [{ id: req.questions[0].id, selected: ['Submit Tripo task'] }] }
+      },
+    },
+    jobs: {
+      jobSeq: 0,
+      async start(spec) {
+        const jid = `job-live-${++this.jobSeq}`
+        const hooks = spec.run({
+          id: jid,
+          updateProgress() {},
+          append() {},
+        })
+        void hooks.done
+        return jid
+      },
+    },
+    shell: {
+      resolve: (s) => s,
+      async execute({ command }) {
+        const argv = JSON.parse(Buffer.from(command.split(' ').at(-1), 'base64url').toString('utf8'))
+        if (argv.includes('whoami')) {
+          activePreflightCount += 1
+          maxConcurrentPreflight = Math.max(maxConcurrentPreflight, activePreflightCount)
+          await new Promise(r => setTimeout(r, 25))
+          activePreflightCount -= 1
+          return {
+            result: async () => ({
+              exitCode: 0,
+              stdout: { text: JSON.stringify({ region: 'cn', balance: 900, key: 'tsk_****8888', api_base_url: 'https://api.tripo3d.com' }) },
+            }),
+          }
+        }
+        if (argv.includes('--dry-run')) {
+          activePreflightCount += 1
+          maxConcurrentPreflight = Math.max(maxConcurrentPreflight, activePreflightCount)
+          await new Promise(r => setTimeout(r, 25))
+          activePreflightCount -= 1
+          return {
+            result: async () => ({
+              exitCode: 0,
+              stdout: {
+                text: JSON.stringify({
+                  dry_run: true,
+                  valid: true,
+                  model: 'P2-20260801',
+                  generation_credits_estimate: 110,
+                  steps: [{ name: 'image-to-model', endpoint: '/v3/generation/image-to-model', payload: { model: 'P2-20260801' } }],
+                }),
+              },
+            }),
+          }
+        }
+        return {
+          observed: {
+            stderr: {
+              readFrom(offset) {
+                return { text: stderrStream.slice(offset), nextOffset: stderrStream.length }
+              },
+            },
+          },
+          result: () => new Promise((res) => {
+            releaseCliRun = () => {
+              if (cliShouldFail) {
+                res({ exitCode: 6, stdout: { text: JSON.stringify({ error: 'generation failed with tsk_leaked_secret_token_999999', exit_code: 6 }) } })
+              } else {
+                res({
+                  exitCode: 0,
+                  stdout: {
+                    text: JSON.stringify({
+                      task_id: SAMPLE_TASK_ID,
+                      status: 'success',
+                      credits_consumed: billedCredits,
+                      model_file: `tripo-out/oak-chest-${SAMPLE_TASK_ID.slice(0, 8)}/model.glb`,
+                    }),
+                  },
+                })
+              }
+            }
+          }),
+        }
+      },
+    },
+  }
+  registerTripoPassthrough(ctx)
+  const recovery = registerTaskRecovery(ctx)
+  registerTaskRecoveryRemote(ctx, recovery)
+  const tool = tools.get('tripo')
+  const exec = {
+    callId: 'call-live-fail',
+    signal: new AbortController().signal,
+    agent: agentObj,
+  }
+
+  // First run fails (0 credits actually charged) -> must redact secret in liveRecord.error AND roll back the 100-credit milestone!
+  const failRun = await tool.execute({
+    args: ['make', 'concept.png', '--model', 'tripo-p2', '-p', 'pbr=false'],
+    title: 'Failed Run',
+    streamPollMs: 10,
+  }, exec)
+  assert.equal(maxConcurrentPreflight, 2, 'whoami and --dry-run must execute concurrently via Promise.all')
+  assert.equal(failRun.fullAccessSpent, 110)
+  releaseCliRun()
+  await new Promise(r => setTimeout(r, 35))
+  const snapFailed = await remoteRecovery.resume('sess-v036', exec.signal)
+  assert.doesNotThrow(() => taskRecoveryEndpoint.result.create().parse(snapFailed))
+  assert.equal(snapFailed.jobs[0].status, 'failed')
+  assert.ok(!snapFailed.jobs[0].error.includes('leaked_secret'), 'live job error must redact tsk_ secrets')
+
+  // Second run succeeds (and over-spends 205 credits via chained steps) -> rolled-back 100 milestone fires on start, and 200 milestone catches up on settle!
+  cliShouldFail = false
+  billedCredits = 205
+  stderrStream = ''
+  const started = await tool.execute({
+    args: ['make', 'concept.png', '--model', 'tripo-p2', '-p', 'pbr=false'],
+    title: 'Oak Chest',
+    streamPollMs: 10,
+  }, { ...exec, callId: 'call-live-1' })
+  assert.equal(approvalCalls, 0, 'Full access preset must not prompt approval.request')
+  assert.equal(questionCalls, 0, 'Full access preset must not block on userQuestions.ask')
+  assert.equal(started.status, 'started')
+  assert.equal(started.fullAccess, true)
+  assert.equal(started.fullAccessSpent, 110, 'failed 0-credit run must roll back milestone so the real paid run reports 110')
+  assert.equal(started.inputImage, 'concept.png')
+  assert.equal(started.model, 'P2-20260801')
+
+  // Immediately after job start, resume() exposes the live starting job
+  const snap0 = await remoteRecovery.resume('sess-v036', exec.signal)
+  assert.doesNotThrow(() => taskRecoveryEndpoint.result.create().parse(snap0))
+  assert.equal(snap0.polling, true)
+  assert.equal(snap0.jobs[0].stage, 'starting')
+  assert.equal(snap0.jobs[0].inputImage, 'concept.png')
+  assert.equal(snap0.jobs[0].callId, 'call-live-1')
+
+  // Stream task UUID + running 42% -> resume() overlays live 42% progress immediately
+  stderrStream += `[tripo] submitted ${SAMPLE_TASK_ID}\nrunning 42%\n`
+  await new Promise(r => setTimeout(r, 35))
+  const snapMid = await remoteRecovery.resume('sess-v036', exec.signal)
+  assert.doesNotThrow(() => taskRecoveryEndpoint.result.create().parse(snapMid))
+  assert.equal(snapMid.jobs[0].taskId, SAMPLE_TASK_ID)
+  assert.equal(snapMid.jobs[0].progress, 42)
+  assert.equal(snapMid.tasks[0]?.taskId, SAMPLE_TASK_ID)
+  assert.equal(snapMid.tasks[0]?.progress, 42)
+
+  // Stream downloading + finish -> resume() shows success, 100%, modelPath, creditsConsumed=205, updated fullAccessSpent=205, and persisted jobId/callId on disk
+  stderrStream += 'downloading 95%\n'
+  await new Promise(r => setTimeout(r, 25))
+  releaseCliRun()
+  await new Promise(r => setTimeout(r, 45))
+  const snapDone = await remoteRecovery.resume('sess-v036', exec.signal)
+  assert.doesNotThrow(() => taskRecoveryEndpoint.result.create().parse(snapDone))
+  assert.equal(snapDone.jobs[0].status, 'success')
+  assert.equal(snapDone.jobs[0].stage, 'completed')
+  assert.equal(snapDone.jobs[0].progress, 100)
+  assert.equal(snapDone.jobs[0].creditsConsumed, 205)
+  assert.equal(snapDone.jobs[0].fullAccessSpent, 205, 'actual charge crossing 200-credit milestone updates liveRecord.fullAccessSpent')
+  assert.equal(snapDone.jobs[0].modelPath, `tripo-out/oak-chest-${SAMPLE_TASK_ID.slice(0, 8)}/model.glb`)
+
+  const { readdir: readdirAsync } = await import('node:fs/promises')
+  const recoveryRoot = join(ws, 'tripo-task-recovery-v1')
+  const owners = await readdirAsync(recoveryRoot)
+  const ownerDir = join(recoveryRoot, owners[0])
+  const ownerFiles = await readdirAsync(ownerDir)
+  assert.equal(ownerFiles.length, 1, `expected single coalesced receipt file per task, found ${ownerFiles.length}`)
+
+  // Status-only disk update without modelPath must NEVER erase the already-persisted modelPath, jobId, or callId!
+  const { recordSubmittedTask } = await import('../plugin/resume.js')
+  await recordSubmittedTask(
+    { dshEnv: { DSH_HOME: ws }, session: { id: 'sess-v036' } },
+    { taskId: SAMPLE_TASK_ID, region: 'cn', status: 'success' },
+    { marker: 'tsk_****8888', base: 'https://api.tripo3d.com' },
+  )
+  const persistedDisk = JSON.parse(await readFile(join(ownerDir, ownerFiles[0]), 'utf8')).receipt
+  assert.equal(persistedDisk.modelPath, `tripo-out/oak-chest-${SAMPLE_TASK_ID.slice(0, 8)}/model.glb`)
+  assert.equal(persistedDisk.jobId, started.jobId)
+  assert.equal(persistedDisk.callId, 'call-live-1')
+
+  // Non-Full-Access danger-full-access still falls back fail-closed to userQuestions.ask
+  fullAccessEnabled = false
+  const nonPresetStarted = await tool.execute({
+    args: ['make', '--model', 'tripo-p2', '-p', 'pbr=false', 'wooden stool'],
+    streamPollMs: 10,
+  }, { ...exec, callId: 'call-live-2' })
+  assert.equal(questionCalls, 1)
+  assert.equal(nonPresetStarted.fullAccess, undefined)
+  releaseCliRun()
+  await new Promise(r => setTimeout(r, 30))
+
+  assert.deepEqual(extractProgressDetails('queued\nrunning 68%'), { summary: 'running 68%', stage: 'running', progress: 68 })
+  assert.equal(parseLiveJobSnapshot({ jobId: 'j1', status: 'running', stage: 'running', inputImage: '../escape.png' }), null)
+  assert.equal(parseLiveJobSnapshot({ jobId: 'j1', status: 'failed', stage: 'failed', error: 'leaked tsk_raw_secret_key_1234567890' }), null)
+  assert.equal(listSessionTripoJobs('sess-v036').length, 3)
 })

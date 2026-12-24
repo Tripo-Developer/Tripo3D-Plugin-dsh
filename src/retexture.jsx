@@ -163,7 +163,7 @@ export function useTextureVersions(api, sessionId, task, revision, targetId) {
         if (!initial && (missingSource ? result.source : child).errorCode) return
         const pending = ['queued', 'running', 'unknown'].includes(child.status)
         if (missingSource || pending || child.status === 'success' && !child.modelPath) {
-          if (attempts++ < 32) timer = setTimeout(() => void refresh(), initial ? 0 : 4500)
+          if (attempts++ < 120) timer = setTimeout(() => void refresh(), initial ? 0 : 2500)
         }
       } catch {
         if (!signal.aborted) setState(previous => ({ ...previous, readFailed: true }))
@@ -171,6 +171,6 @@ export function useTextureVersions(api, sessionId, task, revision, targetId) {
     }
     void refresh(true)
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [api, sessionId, sourceTaskId, region, profile, revision, targetId])
+  }, [api, sessionId, sourceTaskId, region, profile, task.status, task.modelPath, revision, targetId])
   return state
 }

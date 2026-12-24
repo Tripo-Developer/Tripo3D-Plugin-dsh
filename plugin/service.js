@@ -3,16 +3,28 @@
 import { constants as fsConstants, readFileSync } from 'node:fs'
 import { copyFile, mkdir, readFile, realpath, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
-import { startTripoCliJob } from './jobs.js'
+import { setLiveJobFullAccessSpent, startTripoCliJob } from './jobs.js'
 import { recordSubmittedTask } from './resume.js'
 import { signInOnHost, topUpUrlForRegion } from './shell-env.js'
 import { createTripoQuery, extractCliError, inspectTask, longCommandTimeoutMs, runTripo, verifyWorkspaceRegularFile } from './task.js'
-import { isTaskId, isTaskModelPath, isTaskProfile, taskRegions } from './workspace.js'
+import { isTaskId, isTaskModelPath, isTaskProfile, taskRegions, taskStatuses } from './workspace.js'
 
 const MAX_ARGS = 128
 const MAX_ARG_LEN = 4096
 const RESULT_TEXT_MAX = 16_000
+const FULL_ACCESS_STEP = 100
+const UNKNOWN_FULL_ACCESS_ESTIMATE = 50
+const MAX_TRACKED_SPEND_SESSIONS = 64
+const FAST_PREFLIGHT_WHOAMI_ENV = Object.freeze({
+  TRIPO_DSH_HTTP_TIMEOUT_MS: '8000',
+  TRIPO_DSH_MAX_RETRIES: '1',
+})
 const zhApproval = JSON.parse(readFileSync(new URL('./locale/zh.json', import.meta.url), 'utf8')).approval
+const fullAccessSpendBySession = new Map()
+
+export function clearFullAccessSpend() {
+  fullAccessSpendBySession.clear()
+}
 
 const BLOCKED_COMMANDS = new Set(['login', 'logout', 'use', 'config', 'update', 'mcp', 'view', 'completion'])
 const PAID_ROOT_COMMANDS = new Set(['make', 'generate', 'model', 'anim', 'mesh', 'redo', 'ai', 'batch'])
@@ -296,6 +308,147 @@ function optionalService(ctx, key) {
   return typeof ctx.get === 'function' ? (ctx.get(key) ?? ctx[key]) : ctx[key]
 }
 
+/**
+ * Detect whether the user explicitly set this main conversation's DSH permission preset
+ * to Full access (`danger-full-access` + `approval === 'never'`). Bare headless/subagent
+ * `never` overrides without `permissionPresets` stay fail-closed and still ask via `userQuestions`.
+ */
+function isExplicitFullAccessPreset(ctx, exec) {
+  const session = exec?.agent?.session
+  if (!session || session.header?.origin === 'subagent') return false
+  const presets = optionalService(ctx, 'permissionPresets')
+  if (typeof presets?.current !== 'function' || typeof presets?.resolve !== 'function') return false
+  try {
+    const spec = presets.resolve(presets.current(session))
+    return spec?.sandbox === 'danger-full-access' && spec?.approval === 'never'
+  } catch {
+    return false
+  }
+}
+
+function tallySpendTotal(tally) {
+  return Math.round(tally.runs.reduce((sum, item) => {
+    if (typeof item.actual === 'number') {
+      return sum + (item.open ? Math.max(item.estimate, item.actual) : item.actual)
+    }
+    return sum + item.estimate
+  }, 0) * 100) / 100
+}
+
+function startFullAccessSpendRun(sessionId, estimate) {
+  if (typeof sessionId !== 'string' || !sessionId) return null
+  let tally = fullAccessSpendBySession.get(sessionId)
+  if (tally) {
+    fullAccessSpendBySession.delete(sessionId)
+    fullAccessSpendBySession.set(sessionId, tally)
+  } else {
+    tally = { runs: [], nextMark: FULL_ACCESS_STEP }
+    fullAccessSpendBySession.set(sessionId, tally)
+    while (fullAccessSpendBySession.size > MAX_TRACKED_SPEND_SESSIONS) {
+      const oldest = fullAccessSpendBySession.keys().next().value
+      if (oldest === undefined) break
+      fullAccessSpendBySession.delete(oldest)
+    }
+  }
+  const run = {
+    estimate: typeof estimate === 'number' && Number.isFinite(estimate) && estimate > 0
+      ? estimate
+      : UNKNOWN_FULL_ACCESS_ESTIMATE,
+    actual: null,
+    open: true,
+  }
+  tally.runs.push(run)
+  return run
+}
+
+function settleFullAccessSpendRun(sessionId, run, creditsConsumed) {
+  if (!run) return
+  if (typeof creditsConsumed === 'number' && Number.isFinite(creditsConsumed) && creditsConsumed >= 0) {
+    run.actual = creditsConsumed
+  }
+  run.open = false
+  const tally = typeof sessionId === 'string' ? fullAccessSpendBySession.get(sessionId) : undefined
+  if (tally && run.actual === 0) {
+    // Roll back unreached milestone marks when an uncharged failed run had optimistically bumped nextMark.
+    const total = tallySpendTotal(tally)
+    const minNext = (Math.floor(total / FULL_ACCESS_STEP) + 1) * FULL_ACCESS_STEP
+    if (minNext < tally.nextMark) tally.nextMark = minNext
+  }
+}
+
+function consumeFullAccessMilestone(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return undefined
+  const tally = fullAccessSpendBySession.get(sessionId)
+  if (!tally) return undefined
+  const total = tallySpendTotal(tally)
+  if (total < tally.nextMark) return undefined
+  tally.nextMark = (Math.floor(total / FULL_ACCESS_STEP) + 1) * FULL_ACCESS_STEP
+  return Math.round(total)
+}
+
+const VALUE_TAKING_FLAGS = new Set([
+  '-o', '--out', '--output', '--model', '--for', '--then', '-p', '--param',
+  '--seed', '-n', '--count', '--name', '--timeout', '--profile', '--rig-type',
+  '--animation', '--out-format', '--format',
+])
+
+function extractPositionalTargets(argv) {
+  const targets = []
+  let afterDoubleDash = false
+  for (let i = 1; i < argv.length; i++) {
+    const tok = argv[i]
+    if (afterDoubleDash) {
+      targets.push(tok)
+      continue
+    }
+    if (tok === '--') {
+      afterDoubleDash = true
+      continue
+    }
+    if (tok.startsWith('-')) {
+      const flag = tok.split('=', 1)[0]
+      if (!tok.includes('=') && VALUE_TAKING_FLAGS.has(flag)) i += 1
+      continue
+    }
+    targets.push(tok)
+  }
+  return targets
+}
+
+async function resolveInputImageForJob(workspaceRoot, argv) {
+  if (!['make', 'generate'].includes(argv[0]) || typeof workspaceRoot !== 'string' || !isAbsolute(workspaceRoot)) {
+    return undefined
+  }
+  const candidates = extractPositionalTargets(argv).filter(
+    item => /\.(?:png|jpe?g|webp)$/i.test(item) && !/^[a-z][\w+.-]*:/i.test(item),
+  )
+  if (candidates.length === 0) return undefined
+  try {
+    const canonicalRoot = await realpath(workspaceRoot)
+    for (const raw of candidates) {
+      const abs = isAbsolute(raw) ? resolve(raw) : resolve(canonicalRoot, raw)
+      const rel = await verifyWorkspaceRegularFile(canonicalRoot, abs)
+      if (rel && /\.(?:png|jpe?g|webp)$/i.test(rel)) return rel
+    }
+  } catch {}
+  return undefined
+}
+
+function deriveDefaultJobTitle(argv, explicitTitle) {
+  if (typeof explicitTitle === 'string' && explicitTitle.trim()) {
+    const clean = explicitTitle.replace(/\s+/g, ' ').trim()
+    return clean.length > 72 ? `${clean.slice(0, 69)}...` : clean
+  }
+  const positionals = extractPositionalTargets(argv)
+  const meaningful = positionals.find(tok => !isTaskId(tok) && !['text-to-model', 'image-to-model', 'multiview-to-model', 'texture', 'rig', 'retarget', 'decimate', 'convert'].includes(tok))
+  if (meaningful) {
+    const clean = meaningful.replace(/\s+/g, ' ').trim()
+    const base = /\.(?:png|jpe?g|webp|glb|fbx|obj|stl)$/i.test(clean) ? basename(clean) : clean
+    if (base) return base.length > 72 ? `${base.slice(0, 69)}...` : base
+  }
+  return undefined
+}
+
 function summarizeDryRunChainSteps(steps) {
   if (!Array.isArray(steps) || steps.length === 0) return []
   const firstRaw = String(steps[0]?.endpoint ?? steps[0]?.task_type ?? steps[0]?.name ?? steps[0]?.step ?? '').trim()
@@ -388,7 +541,7 @@ async function extractCompletedTaskReceipts(workspaceRoot, region, profile, data
     const key = taskId.toLowerCase()
     if (seen.has(key)) return
     seen.add(key)
-    const normStatus = status === 'success' ? 'success' : 'queued'
+    const normStatus = taskStatuses.includes(status) ? status : 'queued'
     const modelPath = normStatus === 'success' ? await resolveWorkspaceGlbPath(workspaceRoot, taskId, glbCandidates) : undefined
     out.push({
       taskId,
@@ -519,9 +672,10 @@ export function registerTripoPassthrough(ctx) {
       'Run the bundled Tripo CLI directly in the session workspace (pass arguments after `tripo`, for example ' +
       '["models"], ["balance"], ["make", "--dry-run", "--model", "tripo-p2", "-p", "pbr=false", "a wooden chair"], ' +
       '["make", "concept.png", "--model", "tripo-p2", "-p", "pbr=false", "--then", "convert:fbx"], or ["task", "watch", "<task-id>"]). ' +
-      'Read-only and `--dry-run` commands spend 0 credits and return immediately. Paid commands verify the active account, ' +
-      'show estimated credits + balance in a native approval prompt, and run as a background `ctx.jobs` task so you receive ' +
-      'a completion notice without polling. Use `tripo_sign_in` if not signed in.',
+      'Read-only and `--dry-run` commands spend 0 credits and return immediately. Paid commands run a parallel preflight, ' +
+      'show estimated credits + balance in a native approval prompt (or run at once with cumulative 100-credit notices when the ' +
+      'chat is set to Full access), and execute non-blockingly as a background `ctx.jobs` task streaming live progress to the ' +
+      'chat card and right-sidebar Tripo 3D studio so you receive a completion notice without polling. Use `tripo_sign_in` if not signed in.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -589,7 +743,7 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
     return normalizeCliData(data)
   }
 
-  // 2. Paid commands: preflight dry-run (when supported) + live whoami + fail-closed approval.
+  // 2. Paid commands: parallel preflight dry-run + live whoami + fail-closed approval (or Full access direct run).
   let resolvedEstimate = typeof estimatedCredits === 'number' && Number.isFinite(estimatedCredits) && estimatedCredits > 0
     ? estimatedCredits
     : estimateOfflineAnimCredits(argv)
@@ -597,11 +751,26 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
   let resolvedModel
   let extraChainSteps = []
   let accountInfo
+  let fullAccess = false
+  let fullAccessRun = null
   if (kind.paid) {
     if (!exec.agent || exec.agent.session?.header?.origin === 'subagent') {
       throw new Error('Paid Tripo commands require user approval in the main DSH conversation (0 credits spent).')
     }
-    const whoami = await runTripo(ctx, query, ['whoami'], activeProfile, true)
+    const supportsDryRun = argv[0] === 'make' || (argv[0] === 'model' && argv[1] === 'texture')
+    const dryIdx = argv.indexOf('--')
+    const dryArgs = supportsDryRun
+      ? (dryIdx >= 0
+          ? [...argv.slice(0, dryIdx), '--dry-run', '--yes', '--quiet', '--no-open', ...argv.slice(dryIdx)]
+          : [...argv, '--dry-run', '--yes', '--quiet', '--no-open'])
+      : null
+
+    // Run live account verification and offline dry-run planning concurrently to cut preflight latency in half.
+    const [whoami, dry] = await Promise.all([
+      runTripo(ctx, query, ['whoami'], activeProfile, true, { extraEnv: FAST_PREFLIGHT_WHOAMI_ENV }),
+      dryArgs ? runTripo(ctx, query, dryArgs, activeProfile, true) : Promise.resolve(null),
+    ])
+
     if (whoami.result.exitCode !== 0 || !taskRegions.includes(whoami.data?.region)) {
       if (whoami.result.exitCode === 3 || whoami.data?.exit_code === 3) {
         throw new Error('No active Tripo credentials found. Call tripo_sign_in first to sign in via browser (0 credits spent).')
@@ -614,14 +783,8 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
     }
     accountInfo = whoami.data
 
-    const supportsDryRun = argv[0] === 'make' || (argv[0] === 'model' && argv[1] === 'texture')
     let machineVerifiedFreeOnly = false
-    if (supportsDryRun) {
-      const dryIdx = argv.indexOf('--')
-      const dryArgs = dryIdx >= 0
-        ? [...argv.slice(0, dryIdx), '--dry-run', '--yes', '--quiet', '--no-open', ...argv.slice(dryIdx)]
-        : [...argv, '--dry-run', '--yes', '--quiet', '--no-open']
-      const dry = await runTripo(ctx, query, dryArgs, activeProfile, true)
+    if (dry) {
       if (dry.result.exitCode !== 0 || dry.data?.valid === false) {
         throw new Error(extractCliError(dry.data, `Tripo CLI preflight rejected "${display}" (0 credits spent).`, dry.result?.stderr?.text))
       }
@@ -643,6 +806,9 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
 
     if (machineVerifiedFreeOnly) {
       kind.paid = false
+    } else if (isExplicitFullAccessPreset(ctx, exec)) {
+      fullAccess = true
+      fullAccessRun = startFullAccessSpendRun(query.session?.id, resolvedEstimate)
     } else {
       const approved = await requestPaidPassthroughApproval(ctx, exec, {
         display,
@@ -660,16 +826,18 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
     }
   }
 
+  const effectiveTitle = deriveDefaultJobTitle(argv, title)
+  const inputImage = await resolveInputImageForJob(query.root, argv)
   const execArgv = kind.paid ? ['--yes', '--no-open', ...argv] : argv
   const ensureAccountInfo = async () => {
     if (accountInfo && taskRegions.includes(accountInfo.region)) return accountInfo
-    const whoami = await runTripo(ctx, query, ['whoami'], activeProfile, true).catch(() => null)
+    const whoami = await runTripo(ctx, query, ['whoami'], activeProfile, true, { extraEnv: FAST_PREFLIGHT_WHOAMI_ENV }).catch(() => null)
     if (whoami?.result?.exitCode === 0 && taskRegions.includes(whoami.data?.region)) {
       accountInfo = whoami.data
     }
     return accountInfo
   }
-  const recordTaskState = async (taskId, status = 'queued', modelPath) => {
+  const recordTaskState = async (taskId, status = 'queued', modelPath, progress, activeJobId) => {
     if (!taskId) return
     const info = await ensureAccountInfo()
     if (info && taskRegions.includes(info.region)) {
@@ -677,12 +845,15 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
         taskId,
         region: info.region,
         ...(activeProfile ? { profile: activeProfile } : {}),
+        ...(typeof activeJobId === 'string' && activeJobId ? { jobId: activeJobId } : {}),
+        ...(typeof exec?.callId === 'string' && exec.callId ? { callId: exec.callId } : {}),
         status,
+        ...(typeof progress === 'number' && Number.isFinite(progress) ? { progress: Math.max(0, Math.min(100, Math.round(progress))) } : {}),
         ...(modelPath ? { modelPath } : {}),
       }, { marker: info.key, base: info.api_base_url })
     }
   }
-  const recordIfSubmitted = async (data) => {
+  const recordIfSubmitted = async (data, activeJobId) => {
     if (!data || typeof data !== 'object') return []
     if (!collectSubmittedTaskId(data) && !isTaskId(data.source_task_id) && !Array.isArray(data.results) && !Array.isArray(data.candidates)) {
       return []
@@ -691,34 +862,55 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
     if (!info || !taskRegions.includes(info.region)) return []
     const receipts = await extractCompletedTaskReceipts(query.root, info.region, activeProfile, data)
     for (const r of receipts) {
-      await recordTaskState(r.taskId, r.status, r.modelPath)
+      await recordTaskState(r.taskId, r.status, r.modelPath, r.status === 'success' ? 100 : undefined, activeJobId)
     }
     return receipts
   }
 
   // 3. Background execution via ctx.jobs when long-running and supported by the host.
+  const sessionId = query.session?.id
   if (kind.long) {
     const jobId = await startTripoCliJob(ctx, query, {
       argv: execArgv,
       display,
       profile: activeProfile,
-      label: title,
+      region: accountInfo?.region,
+      label: effectiveTitle,
+      model: resolvedModel,
+      inputImage,
+      estimatedCredits: resolvedEstimate,
+      fullAccess,
       callId: exec?.callId,
       rootCallId: exec?.rootCallId,
       streamPollMs: rawInput?.streamPollMs,
-      onTaskObserved: (taskId) => recordTaskState(taskId, 'running'),
-      onCompleted: recordIfSubmitted,
+      onTaskObserved: (taskId, progress, observedJobId) => recordTaskState(taskId, 'running', undefined, progress, observedJobId),
+      onCompleted: (data, completedJobId) => recordIfSubmitted(data, completedJobId),
+      onSettled: ({ ok, creditsConsumed }) => {
+        if (!fullAccessRun) return undefined
+        settleFullAccessSpendRun(sessionId, fullAccessRun, ok ? creditsConsumed : 0)
+        if (!ok) return undefined
+        const extraMilestone = consumeFullAccessMilestone(sessionId)
+        return extraMilestone !== undefined ? { fullAccessSpent: extraMilestone } : undefined
+      },
     })
     if (jobId) {
+      const fullAccessSpent = fullAccess ? consumeFullAccessMilestone(sessionId) : undefined
+      if (fullAccessSpent !== undefined) setLiveJobFullAccessSpent(sessionId, jobId, fullAccessSpent)
       return {
         status: 'started',
         command: display,
         jobId,
-        ...(title ? { title } : {}),
+        ...(effectiveTitle ? { title: effectiveTitle } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
+        ...(inputImage ? { inputImage } : {}),
         ...(kind.paid ? {
           paid: true,
           ...(resolvedEstimate !== undefined ? { estimatedCredits: resolvedEstimate } : {}),
           ...(extraChainSteps.length > 0 ? { chainedPaidSteps: extraChainSteps } : {}),
+          ...(fullAccess ? {
+            fullAccess: true,
+            ...(fullAccessSpent !== undefined ? { fullAccessSpent } : {}),
+          } : {}),
         } : {}),
       }
     }
@@ -726,16 +918,35 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
 
   // 4. Foreground fallback (when --no-wait is set or ctx.jobs is not composed).
   const runQuery = kind.long ? { ...query, timeoutMs: longCommandTimeoutMs } : query
-  const { result, data } = await runTripo(ctx, runQuery, execArgv, activeProfile, true)
+  let result
+  let data
+  try {
+    ({ result, data } = await runTripo(ctx, runQuery, execArgv, activeProfile, true))
+  } catch (err) {
+    if (fullAccessRun) settleFullAccessSpendRun(sessionId, fullAccessRun, 0)
+    throw err
+  }
   if (result.exitCode !== 0) {
+    if (fullAccessRun) settleFullAccessSpendRun(sessionId, fullAccessRun, 0)
     throw new Error(extractCliError(data, `The Tripo CLI exited ${result.exitCode} for "${display}".`, result?.stderr?.text))
   }
+  if (fullAccessRun) {
+    const actualCredits = typeof data?.credits_consumed === 'number' && Number.isFinite(data.credits_consumed)
+      ? data.credits_consumed
+      : undefined
+    settleFullAccessSpendRun(sessionId, fullAccessRun, actualCredits)
+  }
+  const fullAccessSpent = fullAccess ? consumeFullAccessMilestone(sessionId) : undefined
+  const fullAccessMeta = fullAccess
+    ? { fullAccess: true, ...(fullAccessSpent !== undefined ? { fullAccessSpent } : {}) }
+    : {}
   const receipts = await recordIfSubmitted(data)
   const normalized = normalizeCliData(data)
   if (receipts.length === 1) {
     const [primary] = receipts
     return {
       ...normalized,
+      ...fullAccessMeta,
       taskId: primary.taskId,
       region: primary.region,
       status: primary.status,
@@ -743,7 +954,7 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
       ...(primary.profile ? { profile: primary.profile } : {}),
     }
   }
-  return receipts.length > 1 ? { ...normalized, receipts } : normalized
+  return receipts.length > 1 ? { ...normalized, ...fullAccessMeta, receipts } : { ...normalized, ...fullAccessMeta }
 }
 
 export function registerTripoInspect(ctx) {

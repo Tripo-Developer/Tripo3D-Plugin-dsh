@@ -17,7 +17,7 @@ import { registerRemoteConnector } from './connector.js'
 import { registerCreatorConnection, registerCreatorPrompt } from './creator.js'
 import { disposeAllTripoJobs } from './jobs.js'
 import { registerPaidTools } from './paid.js'
-import { registerTripoInspect, registerTripoPassthrough, registerTripoService } from './service.js'
+import { clearFullAccessSpend, registerTripoInspect, registerTripoPassthrough, registerTripoService } from './service.js'
 import { disposeHostSignIns, registerTripoShellEnv, registerTripoSignIn } from './shell-env.js'
 import { registerRetextureRemote } from './retexture.js'
 import { registerTaskRecovery, registerTaskRecoveryRemote } from './resume.js'
@@ -101,6 +101,7 @@ export function apply(ctx, config) {
   ctx.effect?.(() => () => {
     if (typeof disposeSkills === 'function') disposeSkills()
     disposeAllTripoJobs()
+    clearFullAccessSpend()
     disposeHostSignIns()
   })
   ctx.inject(['shellEnv'], scope => registerTripoShellEnv(scope, config))

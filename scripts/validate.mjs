@@ -171,6 +171,7 @@ if (patchPath && existsSync(patchPath)) {
   check(/^\s*-\s*insert:/m.test(patchText), 'patch has an insert section');
   check(new RegExp(`name:\\s*['"]?${pkg.name}['"]?\\s*$`, 'm').test(patchText), `insert row name references the package name "${pkg.name}"`);
   check(/id:\s*\S+/m.test(patchText), 'insert row has an id');
+  check(/@deepseek-ai\/dsh-tool-jobs/.test(patchText), 'preset-tripo-3d-creator loads @deepseek-ai/dsh-tool-jobs so ctx.jobs background streaming never falls back to blocking');
 }
 
 // ---- plugin module behavior --------------------------------------------------

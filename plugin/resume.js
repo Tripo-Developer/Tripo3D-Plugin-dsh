@@ -2,12 +2,12 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { hasActiveTripoJobs } from './jobs.js'
+import { hasActiveTripoJobs, listSessionTripoJobs } from './jobs.js'
 import { atomicRenameWithRetry, inspectTask, tripoAccountFingerprint } from './task.js'
 import {
-  batchSubmitToolName, batchToolName, isTaskModelPath, latestTaskReceipt, parseTaskReceipt, passthroughToolName,
+  batchSubmitToolName, batchToolName, isTaskId, isTaskModelPath, latestTaskReceipt, parseTaskReceipt, passthroughToolName,
   readBatchReceipts, readPassthroughReceipts, readTaskReceipt, submitToolName, taskRecoveryEndpoint,
-  taskRecoveryKey, taskToolName,
+  taskRecoveryKey, taskRegions, taskToolName,
 } from './workspace.js'
 
 const maxTasks = 8
@@ -25,9 +25,13 @@ function recoveryDirectory(dshEnv, sessionId) {
 }
 
 let storageEpoch = 0
+const receiptWriteQueues = new Map()
 
-function recoveryReceipt({ taskId, region, profile, status, progress, modelPath, errorCode, seq }) {
-  return { taskId, region, ...(profile ? { profile } : {}), status,
+function recoveryReceipt({ taskId, region, profile, jobId, callId, status, progress, modelPath, errorCode, seq }) {
+  return { taskId, region, ...(profile ? { profile } : {}),
+    ...(typeof jobId === 'string' && jobId ? { jobId } : {}),
+    ...(typeof callId === 'string' && callId ? { callId } : {}),
+    status,
     ...(progress !== undefined ? { progress } : {}),
     ...(modelPath !== undefined && status === 'success' && isTaskModelPath(modelPath, taskId) ? { modelPath } : {}),
     ...(errorCode ? { errorCode } : {}),
@@ -35,9 +39,17 @@ function recoveryReceipt({ taskId, region, profile, status, progress, modelPath,
 }
 
 async function saveReceipt(path, receipt, accountFingerprint) {
+  let merged = receipt
+  try {
+    const priorRaw = await readFile(path, 'utf8')
+    const priorParsed = JSON.parse(priorRaw)
+    if (priorParsed?.accountFingerprint === accountFingerprint && parseTaskReceipt(priorParsed.receipt)) {
+      merged = latestTaskReceipt(priorParsed.receipt, receipt, true)
+    }
+  } catch {}
   const temporary = `${path}.${randomUUID()}.tmp`
   try {
-    await writeFile(temporary, JSON.stringify({ receipt: recoveryReceipt(receipt), accountFingerprint }), { flag: 'wx', mode: 0o600 })
+    await writeFile(temporary, JSON.stringify({ receipt: recoveryReceipt(merged), accountFingerprint }), { flag: 'wx', mode: 0o600 })
     await atomicRenameWithRetry(temporary, path)
   } finally {
     await unlink(temporary).catch(() => {})
@@ -49,14 +61,25 @@ export async function recordSubmittedTask(query, receipt, account) {
   if (!accountFingerprint || !parseTaskReceipt(receipt) || (!isPending(receipt) && !isTerminal(receipt))) return
   const directory = recoveryDirectory(query.dshEnv, query.session.id)
   if (!directory) return
-  const filename = `${Date.now().toString(36)}-${receipt.taskId.toLowerCase()}-${receipt.region}-${receipt.profile ?? 'env'}.json`
-  try {
-    await mkdir(directory, { recursive: true, mode: 0o700 })
-    await saveReceipt(join(directory, filename), receipt, accountFingerprint)
-    storageEpoch += 1
-  } catch {
-    // Keep the confirmed remote task available in the normal DSH tool receipt.
-  }
+  const suffix = `-${receipt.taskId.toLowerCase()}-${receipt.region}-${receipt.profile ?? 'env'}.json`
+  const queueKey = `${directory}/${suffix}`
+  const prevChain = receiptWriteQueues.get(queueKey) ?? Promise.resolve()
+  const runWrite = prevChain.catch(() => {}).then(async () => {
+    try {
+      await mkdir(directory, { recursive: true, mode: 0o700 })
+      const existingFiles = await readdir(directory).catch(() => [])
+      const matched = existingFiles.filter(name => name.endsWith(suffix)).sort().at(-1)
+      const filename = matched ?? `${Date.now().toString(36)}${suffix}`
+      await saveReceipt(join(directory, filename), receipt, accountFingerprint)
+      storageEpoch += 1
+    } catch {
+      // Keep the confirmed remote task available in the normal DSH tool receipt.
+    }
+  }).finally(() => {
+    if (receiptWriteQueues.get(queueKey) === runWrite) receiptWriteQueues.delete(queueKey)
+  })
+  receiptWriteQueues.set(queueKey, runWrite)
+  await runWrite
 }
 
 async function storedReceipts(directory, signal) {
@@ -118,6 +141,52 @@ function readRecoveryHistory(session, entries) {
   return [...entries.values()].sort((a, b) => b.time - a.time).slice(0, maxTasks)
 }
 
+function mergeLiveJobsIntoRecovery(sessionId, baseTasks, basePolling) {
+  const liveJobs = listSessionTripoJobs(sessionId)
+  if (liveJobs.length === 0) {
+    return { tasks: baseTasks, polling: basePolling }
+  }
+  // `baseTasks` is sorted newest-first (`index 0` is newest). Preserve newest-first ordering
+  // and prepend brand-new live tasks so `.slice(0, maxTasks)` never drops the newest items.
+  const existingMap = new Map()
+  for (const receipt of baseTasks) {
+    existingMap.set(taskRecoveryKey(receipt), receipt)
+  }
+  const prependedKeys = []
+  // `liveJobs` is already newest-first (`listSessionTripoJobs`).
+  for (const job of liveJobs) {
+    if (!isTaskId(job.taskId) || !taskRegions.includes(job.region)) continue
+    const liveReceipt = parseTaskReceipt({
+      taskId: job.taskId,
+      region: job.region,
+      ...(job.profile ? { profile: job.profile } : {}),
+      ...(job.jobId ? { jobId: job.jobId } : {}),
+      ...(job.callId ? { callId: job.callId } : {}),
+      status: job.status,
+      ...(typeof job.progress === 'number' ? { progress: job.progress } : {}),
+      ...(job.status === 'success' && job.modelPath ? { modelPath: job.modelPath } : {}),
+    })
+    if (!liveReceipt) continue
+    const key = taskRecoveryKey(liveReceipt)
+    const prev = existingMap.get(key)
+    if (prev) {
+      existingMap.set(key, latestTaskReceipt(prev, { ...liveReceipt, ...(prev.seq !== undefined ? { seq: prev.seq } : {}) }, true))
+    } else {
+      existingMap.set(key, liveReceipt)
+      prependedKeys.push(key)
+    }
+  }
+  const ordered = [
+    ...prependedKeys.map(k => existingMap.get(k)),
+    ...baseTasks.map(r => existingMap.get(taskRecoveryKey(r))),
+  ].filter(Boolean)
+  return {
+    tasks: ordered.slice(0, maxTasks),
+    jobs: liveJobs,
+    polling: basePolling,
+  }
+}
+
 export function registerTaskRecovery(ctx, { intervalMs = 8_000, maxAttempts = 8, maxDurationMs = 120_000 } = {}) {
   const states = new WeakMap()
   const running = new Set()
@@ -142,7 +211,8 @@ export function registerTaskRecovery(ctx, { intervalMs = 8_000, maxAttempts = 8,
         running.delete(controller)
       })
     }
-    return { tasks: [...state.tasks.values()], polling: Boolean(state.controller) || hasActiveTripoJobs(session.id) }
+    const basePolling = Boolean(state.controller) || hasActiveTripoJobs(session.id)
+    return mergeLiveJobsIntoRecovery(session.id, [...state.tasks.values()], basePolling)
   }
 
   async function recover(agent, state, signal) {
@@ -197,12 +267,12 @@ export function registerTaskRecoveryRemote(ctx, recovery) {
       const activeJob = hasActiveTripoJobs(sessionId)
       const directory = recoveryDirectory(ctx.shellEnv.collect({ signal }), sessionId)
       if (!directory || !(await stat(directory).catch(() => undefined))?.isDirectory()) {
-        return { tasks: [], polling: activeJob }
+        return mergeLiveJobsIntoRecovery(sessionId, [], activeJob)
       }
       signal.throwIfAborted()
       const { agent } = await ctx.sessionController.resolveAgent(sessionId)
       signal.throwIfAborted()
-      return agent ? recovery.start(agent) : { tasks: [], polling: activeJob }
+      return agent ? recovery.start(agent) : mergeLiveJobsIntoRecovery(sessionId, [], activeJob)
     },
   }
   handler.typertRemote = { service: handler, serviceKey: service, namespace }

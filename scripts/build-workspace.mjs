@@ -61,6 +61,17 @@ const tripoCliEmbedPlugin = {
       if (patched === raw) throw new Error('Failed to inject TRIPO_DSH_HTTP_TIMEOUT_MS seam into tripo-cli client.js')
       return { contents: patched, loader: 'js' }
     })
+    b.onLoad({ filter: /[/\\]dist[/\\]util[/\\]spinner\.js$/ }, async (args) => {
+      const raw = await readFile(args.path, 'utf8')
+      const patched = raw
+        .replace('let lastPlainLog = 0;', 'let lastPlainLog = 0;\n    let lastPlainText = initialText;')
+        .replace(
+          'if (Date.now() - lastPlainLog > 5000) {\n                    process.stderr.write(`${next}\\n`);\n                    lastPlainLog = Date.now();\n                }',
+          'if (next !== lastPlainText && Date.now() - lastPlainLog > 800) {\n                    process.stderr.write(`${next}\\n`);\n                    lastPlainLog = Date.now();\n                    lastPlainText = next;\n                }',
+        )
+      if (patched === raw) throw new Error('Failed to inject fast non-TTY progress seam into tripo-cli spinner.js')
+      return { contents: patched, loader: 'js' }
+    })
     b.onLoad({ filter: /[/\\]dist[/\\]version\.js$/ }, () => ({
       contents: `export function cliVersion() { return ${JSON.stringify(tripoCliPkg.version)}; }\n`,
       loader: 'js',

@@ -10,6 +10,7 @@ export const taskIdPattern = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9
 export const profilePattern = '^[a-z0-9][a-z0-9_-]{0,31}$'
 export const taskRegions = ['cn', 'ov']
 export const taskStatuses = ['queued', 'running', 'success', 'failed', 'cancelled', 'banned', 'expired', 'unknown']
+export const liveJobStages = Object.freeze(['starting', 'uploading', 'queued', 'running', 'downloading', 'completed', 'failed', 'cancelled'])
 export const taskErrorCodes = ['accountMismatch', 'taskNotFound', 'statusUnavailable', 'downloadFailed', 'invalidOutput']
 const terminalTaskStatuses = ['success', 'failed', 'cancelled', 'banned', 'expired']
 const maxModelPreviewBytes = 128 * 1024 * 1024
@@ -43,10 +44,22 @@ export function readTaskReceipt(content) {
   }
 }
 
+const isSafeOpaqueId = (v) => typeof v === 'string' && v.length > 0 && v.length <= 128 && !/[\u0000-\u001f]/.test(v)
+
+function containsUnredactedSecret(text) {
+  if (typeof text !== 'string' || !text) return false
+  if (/tsk_[A-Za-z0-9_-]{12,}/.test(text)) return true
+  if (/\bsk-[A-Za-z0-9_-]{12,}\b/.test(text)) return true
+  if (/[A-Za-z][A-Za-z0-9+.-]*:\/\/(?!\*{4}:\*{4}@(?![^/?#\s]*@))[^/?#\s]+@/i.test(text)) return true
+  return false
+}
+
 export function parseTaskReceipt(result) {
   if (!isTaskId(result?.taskId)
     || !taskRegions.includes(result.region) || !taskStatuses.includes(result.status)
     || (result.profile !== undefined && !isTaskProfile(result.profile))
+    || (result.jobId !== undefined && !isSafeOpaqueId(result.jobId))
+    || (result.callId !== undefined && !isSafeOpaqueId(result.callId))
     || (result.progress !== undefined && (!Number.isFinite(result.progress) || result.progress < 0 || result.progress > 100))
     || (result.modelPath !== undefined && (result.status !== 'success' || !isTaskModelPath(result.modelPath, result.taskId)))
     || (result.error !== undefined && typeof result.error !== 'string')
@@ -69,6 +82,38 @@ const sessionIdCodec = recoveryCodec('SessionId', value => {
   return value
 })
 
+function isSafeRelativeInputImage(path) {
+  if (typeof path !== 'string' || !path || path.length > 260 || path.includes('\0') || path.startsWith('/') || path.startsWith('\\')) {
+    return false
+  }
+  if (!/\.(?:png|jpe?g|webp)$/i.test(path)) return false
+  const parts = path.split('/')
+  return parts.every(seg => seg.length > 0 && seg !== '.' && seg !== '..' && !seg.includes('\\'))
+}
+
+export function parseLiveJobSnapshot(job) {
+  if (!job || typeof job !== 'object' || Array.isArray(job)) return null
+  if (typeof job.jobId !== 'string' || !job.jobId || job.jobId.length > 128 || /[\u0000-\u001f]/.test(job.jobId)) return null
+  if (job.callId !== undefined && (typeof job.callId !== 'string' || !job.callId || job.callId.length > 128 || /[\u0000-\u001f]/.test(job.callId))) return null
+  if (job.taskId !== undefined && !isTaskId(job.taskId)) return null
+  if (job.region !== undefined && !taskRegions.includes(job.region)) return null
+  if (job.profile !== undefined && !isTaskProfile(job.profile)) return null
+  if (!taskStatuses.includes(job.status) || !liveJobStages.includes(job.stage)) return null
+  if (job.progress !== undefined && (!Number.isFinite(job.progress) || job.progress < 0 || job.progress > 100)) return null
+  if (job.title !== undefined && (typeof job.title !== 'string' || job.title.length > 160)) return null
+  if (job.command !== undefined && (typeof job.command !== 'string' || job.command.length > 320)) return null
+  if (job.model !== undefined && (typeof job.model !== 'string' || job.model.length > 80)) return null
+  if (job.inputImage !== undefined && !isSafeRelativeInputImage(job.inputImage)) return null
+  if (job.modelPath !== undefined && (job.status !== 'success' || !isTaskId(job.taskId) || !isTaskModelPath(job.modelPath, job.taskId))) return null
+  if (job.estimatedCredits !== undefined && (!Number.isFinite(job.estimatedCredits) || job.estimatedCredits < 0)) return null
+  if (job.creditsConsumed !== undefined && (!Number.isFinite(job.creditsConsumed) || job.creditsConsumed < 0)) return null
+  if (job.fullAccess !== undefined && typeof job.fullAccess !== 'boolean') return null
+  if (job.fullAccessSpent !== undefined && (!Number.isFinite(job.fullAccessSpent) || job.fullAccessSpent < 0)) return null
+  if (job.error !== undefined && (typeof job.error !== 'string' || job.error.length > 360 || containsUnredactedSecret(job.error))) return null
+  if (job.updatedAt !== undefined && (!Number.isFinite(job.updatedAt) || job.updatedAt < 0)) return null
+  return job
+}
+
 export const taskRecoveryEndpoint = {
   id: '@vastai/tripo-dsh#tripoTasks/resume',
   service: 'tripoTasks', namespace: 'tripoTasks', method: 'resume', invocation: { kind: 'direct' },
@@ -77,7 +122,9 @@ export const taskRecoveryEndpoint = {
   result: recoveryCodec('TaskRecovery', value => {
     if (typeof value?.polling !== 'boolean' || !Array.isArray(value?.tasks) || value.tasks.length > 8
       || value.tasks.some(task => !parseTaskReceipt(task)
-        || (task.seq !== undefined && (!Number.isSafeInteger(task.seq) || task.seq < 0)))) {
+        || (task.seq !== undefined && (!Number.isSafeInteger(task.seq) || task.seq < 0)))
+      || (value.jobs !== undefined && (!Array.isArray(value.jobs) || value.jobs.length > 16
+        || value.jobs.some(job => !parseLiveJobSnapshot(job))))) {
       throw new TypeError('Invalid Tripo recovery snapshot.')
     }
     return value
@@ -330,9 +377,16 @@ export function latestTaskReceipt(previous, receipt, recovered = false) {
   if (wasTerminal && (['queued', 'running'].includes(receipt.status) || (recovered && receipt.status === 'unknown'))) {
     return seq > previousSeq ? { ...previous, seq } : previous
   }
-  const next = previous.modelPath && !receipt.modelPath && (receipt.status === 'success'
+  const baseNext = previous.modelPath && !receipt.modelPath && (receipt.status === 'success'
     || (receipt.status === 'unknown' && receipt.errorCode))
     ? { ...receipt, status: 'success', modelPath: previous.modelPath } : receipt
+  const next = (previous.jobId !== undefined && baseNext.jobId === undefined) || (previous.callId !== undefined && baseNext.callId === undefined)
+    ? {
+        ...baseNext,
+        ...(previous.jobId !== undefined && baseNext.jobId === undefined ? { jobId: previous.jobId } : {}),
+        ...(previous.callId !== undefined && baseNext.callId === undefined ? { callId: previous.callId } : {}),
+      }
+    : baseNext
   const keys = Object.keys(next)
   return keys.length === Object.keys(previous).length && keys.every(key => Object.is(next[key], previous[key])) ? previous : next
 }
@@ -399,10 +453,15 @@ export function workspaceGlbPath(address, sessionId) {
   return workspaceModelPath(address, sessionId, ['glb'])
 }
 
-export async function readWorkspaceModel(readBytes, path, signal) {
+export async function readWorkspaceModel(readBytes, path, signal, onProgress) {
   const full = await readBytes(path, {}, signal)
   signal.throwIfAborted()
-  if (full.ok || full.error?.code !== 'workspace-file/too-large') return full
+  if (full.ok || full.error?.code !== 'workspace-file/too-large') {
+    if (full.ok && full.value?.data instanceof Uint8Array && typeof onProgress === 'function') {
+      try { onProgress(full.value.data.byteLength, full.value.data.byteLength) } catch {}
+    }
+    return full
+  }
 
   // DSH applies separate caps to a complete read and to each native byte window.
   let bytes
@@ -417,6 +476,9 @@ export async function readWorkspaceModel(readBytes, path, signal) {
       if (chunk.bytes > maxModelPreviewBytes) return full
       bytes = new Uint8Array(chunk.bytes)
       version = chunk.version
+      if (typeof onProgress === 'function') {
+        try { onProgress(0, bytes.byteLength) } catch {}
+      }
     }
     const data = chunk.data
     if (!(data instanceof Uint8Array) || data.byteLength === 0 || chunk.offset !== offset
@@ -425,6 +487,9 @@ export async function readWorkspaceModel(readBytes, path, signal) {
     }
     bytes.set(data, offset)
     offset += data.byteLength
+    if (typeof onProgress === 'function') {
+      try { onProgress(offset, bytes.byteLength) } catch {}
+    }
     if (chunk.eof && offset === bytes.byteLength) return { ok: true, value: { data: bytes, version } }
     if (chunk.eof || offset === bytes.byteLength) throw new Error('Incomplete model read')
   }

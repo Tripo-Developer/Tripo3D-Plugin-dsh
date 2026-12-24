@@ -26,7 +26,7 @@ function parseCommandOutput(output) {
   }
 }
 
-function redactInlineKeys(text) {
+export function redactInlineKeys(text) {
   return String(text ?? '')
     .replace(/tsk_[A-Za-z0-9_-]+/g, (token) => (
       token.length <= 8 ? 'tsk_****' : `tsk_****${token.slice(-4)}`
@@ -245,6 +245,7 @@ export async function runTripo(ctx, query, args, profile, literal = false, optio
       TRIPO_DISTRIBUTION_CHANNEL: 'deepseek_plugin',
       ...hostProxy.envOverlay,
       ...tripoCliEnv(query.dshEnv, profile),
+      ...(options?.extraEnv && typeof options.extraEnv === 'object' ? options.extraEnv : {}),
     },
     timeoutMs: effectiveTimeoutMs,
     ...(bypassHostClamp ? { onExpiry: 'none' } : {}),
