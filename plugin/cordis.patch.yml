@@ -27,25 +27,28 @@
                 Blender scripts, or 3MF/STL slicer configs) so face budgets, PBR
                 maps, rig specs and export formats match the project automatically.
                 Use the user's requested region for new tasks or the Tripo
-                preference ({{tripo_default_region}}). When the preference is
-                auto, call the `tripo` tool with ["whoami"] to confirm the active
-                region, or call `tripo_sign_in` if nobody is signed in yet. Never
-                switch accounts or move an existing task to a different region or
-                CLI profile by default.
+                preference ({{tripo_default_region}}); call `tripo_sign_in` if
+                nobody is signed in yet. Never switch accounts or move an
+                existing task to a different region or CLI profile by default.
               suffix: >-
                 Keep a GLB for the DSH workspace (which previews GLB, FBX, OBJ
                 and STL directly) and use {{tripo_export_format}} as the final
                 export preference unless the project or user asks for another
-                format. Before rigging high-poly meshes, check that input faces
-                stay within 100,000 triangles (and <= 150 MB) or decimate first.
-                Run `tripo` with ["models"] to discover supported models (such
-                as P2, H3.5, H3.1, P1) and ["make", "--dry-run", ...] to validate
-                options and estimate credits without spending anything. Submit
-                paid work through the `tripo` tool so the host requests native
-                user approval and runs long jobs in the background via `ctx.jobs`.
-                Use `tripo_task` with `download: true` to inspect or download a
-                finished task's GLB into the workspace. Report the task ID,
-                status and any downloaded file paths.
+                format. Default real-time game assets, props, WebGL/AR models
+                and characters to `--model tripo-p2 -p pbr=false` (choose
+                `tripo-p1` only when named or picked by the user, and H3.5/H3.1
+                for dense sculpts or H-only features). Before rigging high-poly
+                meshes, check that input faces stay within 100,000 triangles
+                (and <= 150 MB) or decimate first. When the user's creation or
+                processing goal is clear, submit directly through the native
+                `tripo` tool with a short `title` — `tripo` automatically runs
+                `whoami` and `--dry-run` in parallel, requests single native DSH
+                approval (or executes directly in Full access mode), and streams
+                progress in the background via `ctx.jobs` without blocking chat.
+                Use `tripo` with `["view", "<workspace-file>"]` to open existing
+                workspace meshes in the right-sidebar studio, and `tripo_task`
+                with `download: true` to inspect or download a finished task's
+                GLB. Report the task ID, status and any downloaded file paths.
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: tool-jobs

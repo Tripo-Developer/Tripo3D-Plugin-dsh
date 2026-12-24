@@ -13,7 +13,7 @@ Turn text prompts, single concept images or multi-view character sheets into pro
 
 1. **Connect Your Account**: Open the plugin's **Settings** section, choose your Tripo site (China Mainland or International), and sign in via one-click browser device authorization or save a `tsk_` API key locally on the host (`0600` permissions; raw keys never enter model prompts).
 2. **Describe or Pick a Starter Scenario**: Click one of the starter scenario cards in the right-sidebar `Tripo 3D` panel, or describe your asset and reference images in chat.
-3. **Approve Credits & Inspect in 3D**: Every paid step runs a zero-credit preflight first and displays estimated credits plus live account balance in a native DSH approval prompt. Once approved, background `ctx.jobs` stream progress and open the finished mesh automatically.
+3. **Single Approval & Non-Blocking Live Studio**: Paid requests run account verification and `--dry-run` validation in parallel and open a single native DSH confirmation prompt (or execute directly with 100-credit milestone notices when the session is set to Full access). Once started, chat stays unblocked while background `ctx.jobs` auto-open the right-sidebar `Tripo 3D` studio, stream live percentage progress, and load the finished 3D mesh and preview thumbnail automatically.
 
 ## Data Destination & Billing Disclosure
 

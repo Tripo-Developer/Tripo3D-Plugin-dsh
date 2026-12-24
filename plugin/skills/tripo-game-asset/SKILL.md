@@ -6,7 +6,7 @@ description: Recipes for producing game-ready 3D assets with Tripo and wiring th
 # Game asset pipeline
 
 Recipes on top of the `tripo-3d` skill. Read that skill first for the shell
-requirement, the command form, auth, the blocking behaviour of `tripo make`, exit
+requirement, the command form, auth, non-blocking DSH `tripo` (`ctx.jobs`) vs standalone shell `tripo make` execution, exit
 codes, credit rules and the parameter rules that fail quietly. Every `tripo ...`
 command here uses that skill's command form:
 `TRIPO_CLIENT_APP=deepseek TRIPO_DISTRIBUTION_CHANNEL=deepseek_plugin tripo <args>`

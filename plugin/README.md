@@ -11,12 +11,12 @@ USDZ/3MF for games, film, AR and 3D printing. Works with both Tripo regions
 ## Install
 
 Use DSH `0.2.2-rc.5` or later (`<0.4.0`). In the desktop app, open **Plugins -> Add plugin**,
-enter `@vastai/tripo-dsh@0.3.6`, choose **Install**, then **Enable now**.
+enter `@vastai/tripo-dsh@0.3.7`, choose **Install**, then **Enable now**.
 
 From a terminal:
 
 ```bash
-dsh plugin --profile desktop add @vastai/tripo-dsh@0.3.6
+dsh plugin --profile desktop add @vastai/tripo-dsh@0.3.7
 ```
 
 Reopen Desktop after a terminal installation. For a Web installation, use
@@ -60,7 +60,7 @@ asking for a model, for example "make a low-poly treasure chest 3D model". Insid
 1. Uses the bundled `tripo-cli` runtime directly (outside DSH, it checks `tripo --version` and, with your consent, installs `tripo-cli@latest`).
 2. Asks which Tripo site your account is on if not already configured (see [Regions](#regions)).
 3. Calls `tripo_sign_in` on the host to start browser device authorization and shows the verification URL and one-time code. Open the URL, sign in on that site, enter the code and click **Authorize**; never paste a key into the chat.
-4. Verifies your connection and balance, runs a zero-credit `--dry-run` plan, and waits for native DSH confirmation before spending credits.
+4. Verifies your connection and balance in parallel with a zero-credit `--dry-run` preflight, presents a single native DSH confirmation card (or runs immediately with cumulative 100-credit spend notices in Full access mode), and streams background progress to the auto-opened right-sidebar `Tripo 3D` studio without blocking chat.
 
 Later conversations reuse the stored key and skip the login.
 

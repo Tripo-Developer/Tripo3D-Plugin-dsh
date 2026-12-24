@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { hasActiveTripoJobs, listSessionTripoJobs } from './jobs.js'
 import { atomicRenameWithRetry, inspectTask, tripoAccountFingerprint } from './task.js'
 import {
-  batchSubmitToolName, batchToolName, isTaskId, isTaskModelPath, latestTaskReceipt, parseTaskReceipt, passthroughToolName,
+  batchSubmitToolName, batchToolName, isSafeWorkspaceModelPath, isTaskId, isTaskModelPath, isTaskPreviewImagePath, latestTaskReceipt, parseTaskReceipt, passthroughToolName,
   readBatchReceipts, readPassthroughReceipts, readTaskReceipt, submitToolName, taskRecoveryEndpoint,
   taskRecoveryKey, taskRegions, taskToolName,
 } from './workspace.js'
@@ -25,15 +25,33 @@ function recoveryDirectory(dshEnv, sessionId) {
 }
 
 let storageEpoch = 0
+let previewOpenSeq = 0
 const receiptWriteQueues = new Map()
+const openedPreviewBySession = new Map()
+const maxTrackedPreviewSessions = 64
 
-function recoveryReceipt({ taskId, region, profile, jobId, callId, status, progress, modelPath, errorCode, seq }) {
+export function recordSessionPreviewOpen(sessionId, previewFile) {
+  if (typeof sessionId !== 'string' || !sessionId || !isSafeWorkspaceModelPath(previewFile)) return null
+  const entry = { previewFile, nonce: ++previewOpenSeq }
+  openedPreviewBySession.delete(sessionId)
+  openedPreviewBySession.set(sessionId, entry)
+  while (openedPreviewBySession.size > maxTrackedPreviewSessions) {
+    const oldest = openedPreviewBySession.keys().next().value
+    if (oldest === undefined) break
+    openedPreviewBySession.delete(oldest)
+  }
+  storageEpoch += 1
+  return entry
+}
+
+function recoveryReceipt({ taskId, region, profile, jobId, callId, status, progress, modelPath, previewPath, errorCode, seq }) {
   return { taskId, region, ...(profile ? { profile } : {}),
     ...(typeof jobId === 'string' && jobId ? { jobId } : {}),
     ...(typeof callId === 'string' && callId ? { callId } : {}),
     status,
     ...(progress !== undefined ? { progress } : {}),
     ...(modelPath !== undefined && status === 'success' && isTaskModelPath(modelPath, taskId) ? { modelPath } : {}),
+    ...(previewPath !== undefined && status === 'success' && isTaskPreviewImagePath(previewPath, taskId) ? { previewPath } : {}),
     ...(errorCode ? { errorCode } : {}),
     ...(seq !== undefined ? { seq } : {}) }
 }
@@ -143,8 +161,13 @@ function readRecoveryHistory(session, entries) {
 
 function mergeLiveJobsIntoRecovery(sessionId, baseTasks, basePolling) {
   const liveJobs = listSessionTripoJobs(sessionId)
+  const openedPreview = typeof sessionId === 'string' ? openedPreviewBySession.get(sessionId) : undefined
   if (liveJobs.length === 0) {
-    return { tasks: baseTasks, polling: basePolling }
+    return {
+      tasks: baseTasks,
+      polling: basePolling,
+      ...(openedPreview ? { openedPreview } : {}),
+    }
   }
   // `baseTasks` is sorted newest-first (`index 0` is newest). Preserve newest-first ordering
   // and prepend brand-new live tasks so `.slice(0, maxTasks)` never drops the newest items.
@@ -165,6 +188,7 @@ function mergeLiveJobsIntoRecovery(sessionId, baseTasks, basePolling) {
       status: job.status,
       ...(typeof job.progress === 'number' ? { progress: job.progress } : {}),
       ...(job.status === 'success' && job.modelPath ? { modelPath: job.modelPath } : {}),
+      ...(job.status === 'success' && job.previewPath ? { previewPath: job.previewPath } : {}),
     })
     if (!liveReceipt) continue
     const key = taskRecoveryKey(liveReceipt)
@@ -184,6 +208,7 @@ function mergeLiveJobsIntoRecovery(sessionId, baseTasks, basePolling) {
     tasks: ordered.slice(0, maxTasks),
     jobs: liveJobs,
     polling: basePolling,
+    ...(openedPreview ? { openedPreview } : {}),
   }
 }
 
@@ -255,6 +280,7 @@ export function registerTaskRecovery(ctx, { intervalMs = 8_000, maxAttempts = 8,
   ctx.on('agent/disposed', ({ agent }) => states.get(agent.session)?.controller?.abort())
   ctx.effect(() => () => {
     for (const controller of running) controller.abort()
+    openedPreviewBySession.clear()
   })
   return { start }
 }

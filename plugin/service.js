@@ -2,12 +2,13 @@
 // `tripo` CLI passthrough tool (with native approval + `ctx.jobs` background streaming).
 import { constants as fsConstants, readFileSync } from 'node:fs'
 import { copyFile, mkdir, readFile, realpath, unlink } from 'node:fs/promises'
+import { extname } from 'node:path'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { setLiveJobFullAccessSpent, startTripoCliJob } from './jobs.js'
-import { recordSubmittedTask } from './resume.js'
+import { recordSessionPreviewOpen, recordSubmittedTask } from './resume.js'
 import { signInOnHost, topUpUrlForRegion } from './shell-env.js'
-import { createTripoQuery, extractCliError, inspectTask, longCommandTimeoutMs, runTripo, verifyWorkspaceRegularFile } from './task.js'
-import { isTaskId, isTaskModelPath, isTaskProfile, taskRegions, taskStatuses } from './workspace.js'
+import { createTripoQuery, extractCliError, inspectTask, longCommandTimeoutMs, resolveTripoProfile, runTripo, verifyWorkspaceRegularFile } from './task.js'
+import { isSafeWorkspaceModelPath, isTaskId, isTaskModelPath, isTaskPreviewImagePath, isTaskProfile, previewModelExtensions, taskRegions, taskStatuses } from './workspace.js'
 
 const MAX_ARGS = 128
 const MAX_ARG_LEN = 4096
@@ -26,9 +27,9 @@ export function clearFullAccessSpend() {
   fullAccessSpendBySession.clear()
 }
 
-const BLOCKED_COMMANDS = new Set(['login', 'logout', 'use', 'config', 'update', 'mcp', 'view', 'completion'])
+const BLOCKED_COMMANDS = new Set(['login', 'logout', 'use', 'config', 'update', 'mcp', 'completion'])
 const PAID_ROOT_COMMANDS = new Set(['make', 'generate', 'model', 'anim', 'mesh', 'redo', 'ai', 'batch'])
-const READ_ONLY_COMMANDS = new Set(['models', 'whoami', 'balance', 'usage', 'task', 'history', 'doctor', 'docs', 'help', 'files'])
+const READ_ONLY_COMMANDS = new Set(['models', 'whoami', 'balance', 'usage', 'task', 'history', 'doctor', 'docs', 'help', 'files', 'view'])
 const REFUSED_FLAGS = /^--(?:key|paste|api-key)$/
 const OWNED_FLAGS = new Set(['--json', '--yes', '--no-open', '--quiet'])
 
@@ -200,9 +201,6 @@ export function prepareTripoArgs(args) {
     if (verb === 'login' || verb === 'logout' || verb === 'use' || verb === 'config') {
       throw new Error(`"${verb}" mutates credentials. Call tripo_sign_in for host-managed browser sign-in instead.`)
     }
-    if (verb === 'view') {
-      throw new Error('"view" opens a standalone local server. Use tripo_task with download: true to inspect GLB models in the DSH Tripo 3D workspace panel.')
-    }
     throw new Error(`"${verb}" is not supported inside DSH tool calls.`)
   }
   if (!PAID_ROOT_COMMANDS.has(verb) && !READ_ONLY_COMMANDS.has(verb) && verb !== 'topup') {
@@ -313,7 +311,7 @@ function optionalService(ctx, key) {
  * to Full access (`danger-full-access` + `approval === 'never'`). Bare headless/subagent
  * `never` overrides without `permissionPresets` stay fail-closed and still ask via `userQuestions`.
  */
-function isExplicitFullAccessPreset(ctx, exec) {
+export function isExplicitFullAccessPreset(ctx, exec) {
   const session = exec?.agent?.session
   if (!session || session.header?.origin === 'subagent') return false
   const presets = optionalService(ctx, 'permissionPresets')
@@ -335,7 +333,7 @@ function tallySpendTotal(tally) {
   }, 0) * 100) / 100
 }
 
-function startFullAccessSpendRun(sessionId, estimate) {
+export function startFullAccessSpendRun(sessionId, estimate) {
   if (typeof sessionId !== 'string' || !sessionId) return null
   let tally = fullAccessSpendBySession.get(sessionId)
   if (tally) {
@@ -361,7 +359,7 @@ function startFullAccessSpendRun(sessionId, estimate) {
   return run
 }
 
-function settleFullAccessSpendRun(sessionId, run, creditsConsumed) {
+export function settleFullAccessSpendRun(sessionId, run, creditsConsumed) {
   if (!run) return
   if (typeof creditsConsumed === 'number' && Number.isFinite(creditsConsumed) && creditsConsumed >= 0) {
     run.actual = creditsConsumed
@@ -376,7 +374,7 @@ function settleFullAccessSpendRun(sessionId, run, creditsConsumed) {
   }
 }
 
-function consumeFullAccessMilestone(sessionId) {
+export function consumeFullAccessMilestone(sessionId) {
   if (typeof sessionId !== 'string' || !sessionId) return undefined
   const tally = fullAccessSpendBySession.get(sessionId)
   if (!tally) return undefined
@@ -508,25 +506,71 @@ async function resolveWorkspaceGlbPath(workspaceRoot, taskId, candidates) {
       const rel = await verifyWorkspaceRegularFile(canonicalRoot, candidate)
       if (!rel) continue
       if (isTaskModelPath(rel, taskId)) return rel
-      if (/^tripo-out\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]+\.glb$/i.test(rel)) {
+      if (isSafeWorkspaceModelPath(rel)) {
         const verifiedAbs = join(canonicalRoot, ...rel.split('/'))
         const metaPath = join(dirname(verifiedAbs), 'task.json')
         if (!await verifyWorkspaceRegularFile(canonicalRoot, metaPath)) continue
         const meta = JSON.parse(await readFile(metaPath, 'utf8'))
         if (typeof meta?.task_id !== 'string' || meta.task_id.toLowerCase() !== taskId.toLowerCase()) continue
 
-        const slug = basename(dirname(verifiedAbs))
+        const rawDir = basename(dirname(verifiedAbs))
+        const strippedDir = rawDir.toLowerCase().endsWith(`-${id8}`)
+          ? rawDir.slice(0, -(id8.length + 1))
+          : rawDir
+        const cleanSlug = strippedDir.replace(/[^A-Za-z0-9_.-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '') || 'model'
         const file = basename(verifiedAbs)
-        const bridgedDir = join(canonicalRoot, 'tripo-out', `${slug}-${id8}`)
+        const bridgedDir = join(canonicalRoot, 'tripo-out', `${cleanSlug}-${id8}`)
         const bridgedAbs = join(bridgedDir, file)
-        const bridgedRel = `tripo-out/${slug}-${id8}/${file}`
+        const bridgedRel = `tripo-out/${cleanSlug}-${id8}/${file}`
         if (!isTaskModelPath(bridgedRel, taskId)) continue
         await mkdir(bridgedDir, { recursive: true })
-        await unlink(bridgedAbs).catch(() => {})
-        await copyFile(verifiedAbs, bridgedAbs, fsConstants.COPYFILE_EXCL)
+        if (bridgedAbs !== verifiedAbs) {
+          await unlink(bridgedAbs).catch(() => {})
+          await copyFile(verifiedAbs, bridgedAbs, fsConstants.COPYFILE_EXCL)
+        }
+        // Also bridge sibling preview image (preview.png / rendered_image.webp) so cards & studio display the rendered thumbnail
+        for (const previewName of ['preview.png', 'rendered_image.webp', 'preview.webp', 'preview.jpg']) {
+          const siblingPreview = join(dirname(verifiedAbs), previewName)
+          if (await verifyWorkspaceRegularFile(canonicalRoot, siblingPreview)) {
+            const bridgedPreview = join(bridgedDir, previewName)
+            if (bridgedPreview !== siblingPreview) {
+              await unlink(bridgedPreview).catch(() => {})
+              await copyFile(siblingPreview, bridgedPreview, fsConstants.COPYFILE_EXCL).catch(() => {})
+            }
+            break
+          }
+        }
         if (await verifyWorkspaceRegularFile(canonicalRoot, bridgedAbs) !== bridgedRel) continue
         return bridgedRel
       }
+    } catch {}
+  }
+  return undefined
+}
+
+async function resolveWorkspacePreviewImagePath(workspaceRoot, taskId, modelPath, candidates) {
+  if (!isTaskId(taskId) || typeof workspaceRoot !== 'string' || !isAbsolute(workspaceRoot)) return undefined
+  let canonicalRoot
+  try {
+    canonicalRoot = await realpath(workspaceRoot)
+  } catch {
+    return undefined
+  }
+  const allCandidates = [...candidates]
+  if (typeof modelPath === 'string' && modelPath.includes('/')) {
+    allCandidates.push(
+      `${dirname(modelPath)}/preview.png`,
+      `${dirname(modelPath)}/rendered_image.webp`,
+      `${dirname(modelPath)}/preview.webp`,
+      `${dirname(modelPath)}/preview.jpg`,
+    )
+  }
+  for (const raw of allCandidates) {
+    if (typeof raw !== 'string' || !raw.trim() || !/\.(?:png|jpe?g|webp)$/i.test(raw)) continue
+    try {
+      const candidate = isAbsolute(raw) ? resolve(raw) : resolve(canonicalRoot, raw)
+      const rel = await verifyWorkspaceRegularFile(canonicalRoot, candidate)
+      if (rel && isTaskPreviewImagePath(rel, taskId)) return rel
     } catch {}
   }
   return undefined
@@ -536,29 +580,36 @@ async function extractCompletedTaskReceipts(workspaceRoot, region, profile, data
   if (!data || typeof data !== 'object' || !taskRegions.includes(region)) return []
   const out = []
   const seen = new Set()
-  const add = async (taskId, status, glbCandidates) => {
+  const add = async (taskId, status, glbCandidates, previewCandidates = []) => {
     if (!isTaskId(taskId)) return
     const key = taskId.toLowerCase()
     if (seen.has(key)) return
     seen.add(key)
     const normStatus = taskStatuses.includes(status) ? status : 'queued'
     const modelPath = normStatus === 'success' ? await resolveWorkspaceGlbPath(workspaceRoot, taskId, glbCandidates) : undefined
+    const previewPath = normStatus === 'success'
+      ? await resolveWorkspacePreviewImagePath(workspaceRoot, taskId, modelPath, previewCandidates)
+      : undefined
     out.push({
       taskId,
       region,
       ...(profile ? { profile } : {}),
       status: normStatus,
       ...(modelPath ? { modelPath } : {}),
+      ...(previewPath ? { previewPath } : {}),
     })
   }
   if (isTaskId(data.source_task_id) && data.source_model_file) {
-    await add(data.source_task_id, 'success', [data.source_model_file])
+    await add(data.source_task_id, 'success', [data.source_model_file], [data.source_preview])
   }
   const primaryId = collectSubmittedTaskId(data)
   if (primaryId) {
     await add(primaryId, data.status, [
       data.model_file,
       data.modelPath,
+      ...(Array.isArray(data.files) ? data.files : []),
+    ], [
+      data.preview,
       ...(Array.isArray(data.files) ? data.files : []),
     ])
   }
@@ -567,6 +618,9 @@ async function extractCompletedTaskReceipts(workspaceRoot, region, profile, data
     for (const item of list) {
       await add(item?.task_id, item?.status ?? data.status, [
         item?.model_file,
+        ...(Array.isArray(item?.files) ? item.files : []),
+      ], [
+        item?.preview,
         ...(Array.isArray(item?.files) ? item.files : []),
       ])
     }
@@ -722,6 +776,27 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
   const query = createTripoQuery(ctx, exec)
   const display = formatTripoDisplay(argv)
 
+  // 0. Studio mesh preview command (`tripo view <workspace-file.glb|fbx|obj|stl>`): 0 credits, opens in Right-Sidebar Tripo 3D Studio.
+  if (argv[0] === 'view') {
+    const targetRaw = extractPositionalTargets(argv)[0]
+    if (typeof targetRaw !== 'string' || !targetRaw.trim()) {
+      throw new Error('Pass a workspace model file path (.glb, .fbx, .obj, or .stl) to `tripo` ["view", "<file>"].')
+    }
+    const canonicalRoot = await realpath(query.root)
+    const abs = isAbsolute(targetRaw) ? resolve(targetRaw) : resolve(canonicalRoot, targetRaw)
+    const rel = await verifyWorkspaceRegularFile(canonicalRoot, abs)
+    const ext = extname(rel ?? '').replace(/^\./, '').toLowerCase()
+    if (!rel || !isSafeWorkspaceModelPath(rel) || !previewModelExtensions.includes(ext)) {
+      throw new Error(`Model file "${targetRaw}" must be an existing regular .glb, .fbx, .obj, or .stl file inside this workspace.`)
+    }
+    recordSessionPreviewOpen(query.session?.id, rel)
+    return {
+      status: 'opened',
+      previewFile: rel,
+      format: ext.toUpperCase(),
+    }
+  }
+
   // 1. Read-only and --dry-run commands: immediate safe execution, 0 credits spent.
   if (!kind.paid && !kind.long) {
     const { result, data } = await runTripo(ctx, query, argv, activeProfile, true)
@@ -732,9 +807,10 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
       throw new Error(extractCliError(data, `The Tripo CLI exited ${result.exitCode} for "${display}".`, result?.stderr?.text))
     }
     if (argv[0] === 'task' && argv.includes('--download') && collectSubmittedTaskId(data)) {
-      const whoami = await runTripo(ctx, query, ['whoami'], activeProfile, true).catch(() => null)
+      const whoami = await runTripo(ctx, query, ['whoami'], activeProfile, true, { extraEnv: FAST_PREFLIGHT_WHOAMI_ENV }).catch(() => null)
       if (whoami?.result?.exitCode === 0 && taskRegions.includes(whoami.data?.region)) {
-        const receipts = await extractCompletedTaskReceipts(query.root, whoami.data.region, activeProfile, data)
+        const dlProfile = resolveTripoProfile(whoami.data, whoami.data.region, activeProfile)?.profile
+        const receipts = await extractCompletedTaskReceipts(query.root, whoami.data.region, dlProfile, data)
         for (const r of receipts) {
           await recordSubmittedTask(query, r, { marker: whoami.data.key, base: whoami.data.api_base_url })
         }
@@ -837,19 +913,26 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
     }
     return accountInfo
   }
-  const recordTaskState = async (taskId, status = 'queued', modelPath, progress, activeJobId) => {
+  const resolvedReceiptProfile = (info) => (
+    info && taskRegions.includes(info.region)
+      ? resolveTripoProfile(info, info.region, activeProfile)?.profile
+      : activeProfile
+  )
+  const recordTaskState = async (taskId, status = 'queued', modelPath, progress, activeJobId, previewPath) => {
     if (!taskId) return
     const info = await ensureAccountInfo()
     if (info && taskRegions.includes(info.region)) {
+      const receiptProfile = resolvedReceiptProfile(info)
       await recordSubmittedTask(query, {
         taskId,
         region: info.region,
-        ...(activeProfile ? { profile: activeProfile } : {}),
+        ...(receiptProfile ? { profile: receiptProfile } : {}),
         ...(typeof activeJobId === 'string' && activeJobId ? { jobId: activeJobId } : {}),
         ...(typeof exec?.callId === 'string' && exec.callId ? { callId: exec.callId } : {}),
         status,
         ...(typeof progress === 'number' && Number.isFinite(progress) ? { progress: Math.max(0, Math.min(100, Math.round(progress))) } : {}),
         ...(modelPath ? { modelPath } : {}),
+        ...(previewPath ? { previewPath } : {}),
       }, { marker: info.key, base: info.api_base_url })
     }
   }
@@ -860,9 +943,10 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
     }
     const info = await ensureAccountInfo()
     if (!info || !taskRegions.includes(info.region)) return []
-    const receipts = await extractCompletedTaskReceipts(query.root, info.region, activeProfile, data)
+    const receiptProfile = resolvedReceiptProfile(info)
+    const receipts = await extractCompletedTaskReceipts(query.root, info.region, receiptProfile, data)
     for (const r of receipts) {
-      await recordTaskState(r.taskId, r.status, r.modelPath, r.status === 'success' ? 100 : undefined, activeJobId)
+      await recordTaskState(r.taskId, r.status, r.modelPath, r.status === 'success' ? 100 : undefined, activeJobId, r.previewPath)
     }
     return receipts
   }
@@ -870,10 +954,12 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
   // 3. Background execution via ctx.jobs when long-running and supported by the host.
   const sessionId = query.session?.id
   if (kind.long) {
+    if (!accountInfo) await ensureAccountInfo()
     const jobId = await startTripoCliJob(ctx, query, {
       argv: execArgv,
       display,
       profile: activeProfile,
+      recordedProfile: resolvedReceiptProfile(accountInfo),
       region: accountInfo?.region,
       label: effectiveTitle,
       model: resolvedModel,
@@ -951,6 +1037,7 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
       region: primary.region,
       status: primary.status,
       ...(primary.modelPath ? { modelPath: primary.modelPath } : {}),
+      ...(primary.previewPath ? { previewPath: primary.previewPath } : {}),
       ...(primary.profile ? { profile: primary.profile } : {}),
     }
   }

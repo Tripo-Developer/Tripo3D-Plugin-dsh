@@ -7,7 +7,7 @@ import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { setTimeout as sleepMs } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { resolveHostTripoProxyInfo, tripoCliEnv } from './shell-env.js'
-import { isTaskId, isTaskModelPath, isTaskProfile, taskErrorCodes, taskRegions, taskStatuses, taskToolName } from './workspace.js'
+import { isTaskId, isTaskModelPath, isTaskPreviewImagePath, isTaskProfile, taskErrorCodes, taskRecoveryKey, taskRegions, taskStatuses, taskToolName } from './workspace.js'
 
 const SHIM_CLI_PATH = fileURLToPath(new URL('./cli-shim.js', import.meta.url))
 const BUNDLED_RAW_CLI_PATH = fileURLToPath(new URL('./dist/tripo-cli.js', import.meta.url))
@@ -320,9 +320,42 @@ function accountError({ result, data }, errorCode, error) {
   return { errorCode, error }
 }
 
+const downloadQueues = new Map()
+const downloadedFiles = new Map()
+const maxRememberedDownloads = 256
+
+function rememberDownloadedFiles(key, value) {
+  downloadedFiles.delete(key)
+  downloadedFiles.set(key, value)
+  while (downloadedFiles.size > maxRememberedDownloads) {
+    const oldest = downloadedFiles.keys().next().value
+    if (oldest === undefined) break
+    downloadedFiles.delete(oldest)
+  }
+}
+
+async function resolveCachedDownload(canonicalRoot, key, receipt) {
+  const cached = downloadedFiles.get(key)
+  if (!cached?.modelPath) return null
+  const modelCandidate = resolve(canonicalRoot, cached.modelPath)
+  if (await verifyWorkspaceRegularFile(canonicalRoot, modelCandidate).catch(() => null) !== cached.modelPath
+    || !isTaskModelPath(cached.modelPath, receipt.taskId)) {
+    downloadedFiles.delete(key)
+    return null
+  }
+  let previewPath
+  if (cached.previewPath) {
+    const previewCandidate = resolve(canonicalRoot, cached.previewPath)
+    if (await verifyWorkspaceRegularFile(canonicalRoot, previewCandidate).catch(() => null) === cached.previewPath
+      && isTaskPreviewImagePath(cached.previewPath, receipt.taskId)) {
+      previewPath = cached.previewPath
+    }
+  }
+  return { ...receipt, modelPath: cached.modelPath, ...(previewPath ? { previewPath } : {}) }
+}
+
 async function downloadModel(ctx, query, receipt) {
   const failure = (errorCode, error) => ({ ...receipt, errorCode, error })
-  let directory
   try {
     const policy = ctx.sandboxPolicy.resolve({ session: query.session })
     if (policy.mode !== 'workspace-write' && policy.mode !== 'danger-full-access') {
@@ -337,34 +370,63 @@ async function downloadModel(ctx, query, receipt) {
       return failure('downloadFailed', 'The download needs the conversation’s original writable workspace. Switch back and retry this task ID.')
     }
     query.signal.throwIfAborted()
-    // Each attempt gets an empty directory, so a retry cannot overwrite an older model or follow an existing file link.
-    directory = await mkdtemp(join(canonicalRoot, `tripo-task-${receipt.taskId.slice(0, 8).toLowerCase()}-`))
-    const directoryName = basename(directory)
-    const run = await runTripo(ctx, { ...query, policy, timeoutMs: downloadTimeoutMs }, ['task', 'get', receipt.taskId, '--download', '--out', directoryName], receipt.profile)
-    if (run.result.exitCode !== 0) {
-      return { ...receipt, ...accountError(run, 'downloadFailed', 'The task succeeded, but the download failed. Retry downloading this task ID.') }
+    const lockKey = `${canonicalRoot}\0${taskRecoveryKey(receipt)}`
+    const previous = downloadQueues.get(lockKey)
+    const run = (previous ? previous.catch(() => {}) : Promise.resolve()).then(async () => {
+      query.signal.throwIfAborted()
+      const cached = await resolveCachedDownload(canonicalRoot, lockKey, receipt)
+      if (cached) return cached
+      let directory
+      try {
+        // Each attempt gets an empty directory, so a retry cannot overwrite an older model or follow an existing file link.
+        directory = await mkdtemp(join(canonicalRoot, `tripo-task-${receipt.taskId.slice(0, 8).toLowerCase()}-`))
+        const directoryName = basename(directory)
+        const cliRun = await runTripo(ctx, { ...query, policy, timeoutMs: downloadTimeoutMs }, ['task', 'get', receipt.taskId, '--download', '--out', directoryName], receipt.profile)
+        if (cliRun.result.exitCode !== 0) {
+          return { ...receipt, ...accountError(cliRun, 'downloadFailed', 'The task succeeded, but the download failed. Retry downloading this task ID.') }
+        }
+        if (cliRun.data?.task_id !== receipt.taskId || cliRun.data?.status !== 'success') {
+          return failure('invalidOutput', 'Tripo returned a different task or status during download. Query the original task again.')
+        }
+        const path = Array.isArray(cliRun.data.files)
+          ? cliRun.data.files.find(file => typeof file === 'string' && /\.glb$/i.test(file))
+          : undefined
+        if (!path) return failure('invalidOutput', 'The task did not produce a GLB file. Check the task output format in Tripo.')
+        const model = resolve(canonicalRoot, path)
+        const modelPath = `${directoryName}/${basename(model)}`
+        const verifiedRel = await verifyWorkspaceRegularFile(canonicalRoot, model)
+        if (verifiedRel !== modelPath || !isTaskModelPath(modelPath, receipt.taskId)) {
+          return failure('invalidOutput', 'The downloaded model is not an allowed workspace file. Retry downloading this task ID.')
+        }
+        let previewPath
+        const rawPreview = Array.isArray(cliRun.data.files)
+          ? cliRun.data.files.find(file => typeof file === 'string' && /\.(?:png|jpe?g|webp)$/i.test(file))
+          : undefined
+        if (rawPreview) {
+          const previewFile = resolve(canonicalRoot, rawPreview)
+          const candidatePreviewRel = `${directoryName}/${basename(previewFile)}`
+          if (await verifyWorkspaceRegularFile(canonicalRoot, previewFile) === candidatePreviewRel
+            && isTaskPreviewImagePath(candidatePreviewRel, receipt.taskId)) {
+            previewPath = candidatePreviewRel
+          }
+        }
+        query.signal.throwIfAborted()
+        rememberDownloadedFiles(lockKey, { modelPath, ...(previewPath ? { previewPath } : {}) })
+        return { ...receipt, modelPath, ...(previewPath ? { previewPath } : {}) }
+      } finally {
+        // Remove only the empty directory this call created, never a partial or completed download.
+        if (directory !== undefined) await rmdir(directory).catch(() => {})
+      }
+    })
+    downloadQueues.set(lockKey, run)
+    try {
+      return await run
+    } finally {
+      if (downloadQueues.get(lockKey) === run) downloadQueues.delete(lockKey)
     }
-    if (run.data?.task_id !== receipt.taskId || run.data?.status !== 'success') {
-      return failure('invalidOutput', 'Tripo returned a different task or status during download. Query the original task again.')
-    }
-    const path = Array.isArray(run.data.files)
-      ? run.data.files.find(file => typeof file === 'string' && /\.glb$/i.test(file))
-      : undefined
-    if (!path) return failure('invalidOutput', 'The task did not produce a GLB file. Check the task output format in Tripo.')
-    const model = resolve(canonicalRoot, path)
-    const modelPath = `${directoryName}/${basename(model)}`
-    const verifiedRel = await verifyWorkspaceRegularFile(canonicalRoot, model)
-    if (verifiedRel !== modelPath || !isTaskModelPath(modelPath, receipt.taskId)) {
-      return failure('invalidOutput', 'The downloaded model is not an allowed workspace file. Retry downloading this task ID.')
-    }
-    query.signal.throwIfAborted()
-    return { ...receipt, modelPath }
   } catch {
     query.signal.throwIfAborted()
     return failure('downloadFailed', 'The task succeeded, but its GLB could not be saved in this workspace. Retry downloading this task ID.')
-  } finally {
-    // Remove only the empty directory this call created, never a partial or completed download.
-    if (directory !== undefined) await rmdir(directory).catch(() => {})
   }
 }
 
@@ -441,6 +503,7 @@ export function registerTaskTool(ctx) {
           status: { type: 'string', enum: taskStatuses },
           progress: { type: 'number' },
           modelPath: { type: 'string' },
+          previewPath: { type: 'string' },
           error: { type: 'string' },
           errorCode: { type: 'string', enum: taskErrorCodes },
         },

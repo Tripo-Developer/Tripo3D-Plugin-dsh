@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { retargetPresets, rigBodyTypes } from '../plugin/workspace.js'
+import { notifyTripoAccountChanged } from './creator.jsx'
 
 export function motionLabel(preset, t) {
   return t(`motion_${preset.split(':').at(-1)}`)
@@ -83,6 +84,7 @@ export function ModelOperationForm({ api, submitQuote, sessionId, source, operat
         if (result.status === 'queued' && result.taskId) {
           setSubmittedId(result.taskId)
           setNotice(result.error ? 'textureVersionUnsaved' : `${labelPrefix}Submitted`)
+          notifyTripoAccountChanged()
           if (!result.error) onSubmitted(result.taskId)
         } else {
           const known = ['cancelled', 'alreadyUsed', 'expired', 'unavailable']

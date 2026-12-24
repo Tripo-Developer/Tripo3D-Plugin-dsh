@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
@@ -1743,4 +1743,355 @@ test('v0.3.6 regressions: tripo:compose prompt, parallel preflight, Full access 
   assert.equal(parseLiveJobSnapshot({ jobId: 'j1', status: 'running', stage: 'running', inputImage: '../escape.png' }), null)
   assert.equal(parseLiveJobSnapshot({ jobId: 'j1', status: 'failed', stage: 'failed', error: 'leaked tsk_raw_secret_key_1234567890' }), null)
   assert.equal(listSessionTripoJobs('sess-v036').length, 3)
+})
+
+test('v0.3.7 regressions: single-confirmation compose prompt, 0-credit tripo view studio open, preview.png thumbnail bridging, and right-sidebar Full access background jobs', async (t) => {
+  const { registerRetextureRemote } = await import('../plugin/retexture.js')
+  const { isSafeWorkspaceModelPath, isTaskPreviewImagePath, latestTaskReceipt, parseTaskReceipt, textureEndpoints } = await import('../plugin/workspace.js')
+
+  const ws = await realpath(await mkdtemp(join(tmpdir(), 'tripo-v037-test-')))
+  clearFullAccessSpend()
+  t.after(async () => {
+    disposeAllTripoJobs()
+    clearFullAccessSpend()
+    await rm(ws, { recursive: true, force: true })
+  })
+
+  // 1. Single-confirmation compose guidance & ["view", "<workspace-relative-path>"]
+  const compose = buildTripoComposeText(
+    { tools: { definitions: () => [{ name: 'tripo' }, { name: 'tripo_sign_in' }, { name: 'tripo_task' }] } },
+    Config({ defaultRegion: 'cn', exportFormat: 'GLB' }),
+    { scope: {}, toolSet: {} },
+  )
+  assert.match(compose, /Single native confirmation \(zero double-asking\)/)
+  assert.match(compose, /\["view", "<workspace-relative-path>"\]/)
+
+  // 2. 0-credit `tripo ["view", "<workspace-file>"]` opens regular workspace meshes and rejects traversal / symlinks / non-meshes
+  await mkdir(join(ws, 'assets'), { recursive: true })
+  await writeFile(join(ws, 'assets', 'prop.glb'), 'glTF-mock')
+  await writeFile(join(ws, 'README.md'), '# doc')
+  const outsideDir = await realpath(await mkdtemp(join(tmpdir(), 'tripo-v037-outside-')))
+  t.after(async () => { await rm(outsideDir, { recursive: true, force: true }) })
+  const outsideGlb = join(outsideDir, 'secret.glb')
+  await writeFile(outsideGlb, 'outside')
+  await symlink(outsideGlb, join(ws, 'assets', 'linked.glb'))
+
+  const SOURCE_ID = '77777777-8888-4999-aaaa-bbbbbbbbbbbb'
+  const CHILD_ID = '99999999-8888-4999-aaaa-cccccccccccc'
+  const id8 = SOURCE_ID.slice(0, 8)
+  const childId8 = CHILD_ID.slice(0, 8)
+
+  const tools = new Map()
+  let retextureImpl
+  let remoteRecovery
+  let effectCleanup
+  let questionCalls = 0
+  let cliCalls = 0
+  let childInspectPolls = 0
+
+  const sessionObj = {
+    id: 'sess-v037',
+    seq: 1,
+    isOwnSeq: () => true,
+    snapshotEvents: () => [],
+    header: { cwd: ws, origin: 'user' },
+  }
+  const agentObj = { session: sessionObj }
+
+  const ctx = {
+    on() { return () => {} },
+    effect(fn) {
+      const clean = fn()
+      if (typeof clean === 'function') {
+        const prev = effectCleanup
+        effectCleanup = () => { prev?.(); clean() }
+      }
+    },
+    provide(key, value) {
+      if (key === 'tripoTexture') retextureImpl = value
+      if (key === 'tripoTasks') remoteRecovery = value
+    },
+    typert: { register() {} },
+    tools: { register(def) { tools.set(def.name, def) } },
+    sessionController: {
+      async resolveAgent(sessionId) {
+        return sessionId === 'sess-v037' ? { agent: agentObj } : null
+      },
+    },
+    sandboxPolicy: {
+      resolve() {
+        return { mode: 'danger-full-access', workspaceRoot: ws }
+      },
+    },
+    permissionPresets: {
+      current: () => 'full-access',
+      resolve: (id) => (id === 'full-access'
+        ? { sandbox: 'danger-full-access', approval: 'never' }
+        : { sandbox: 'danger-full-access', approval: 'on-request' }),
+    },
+    workingDirectory: { get: () => ws },
+    userQuestions: {
+      async ask(req) {
+        questionCalls += 1
+        return { answers: [{ id: req.questions[0].id, selected: ['Submit Tripo task'] }] }
+      },
+    },
+    jobs: {
+      jobSeq: 0,
+      async start(spec) {
+        const jid = `job-v037-${++this.jobSeq}`
+        const hooks = spec.run({
+          id: jid,
+          updateProgress() {},
+          append() {},
+        })
+        void hooks.done
+        return jid
+      },
+    },
+    shellEnv: { collect: () => ({ DSH_SESSION_ID: 'sess-v037', DSH_HOME: ws }) },
+    shell: {
+      resolve(spec) { return spec },
+      async execute(spec) {
+        cliCalls += 1
+        const cmd = spec.command
+        const b64Match = cmd.match(/--dsh-argv-b64\s+'?([A-Za-z0-9_-]+)'?/)
+        const argv = b64Match
+          ? JSON.parse(Buffer.from(b64Match[1], 'base64url').toString('utf8'))
+          : (cmd.replace(/^.*cli-shim\.js'\s+/, '').match(/'[^']+'|\S+/g) ?? []).map(s => s.replace(/^'|'$/g, ''))
+        if (argv.includes('whoami')) {
+          return {
+            async result() {
+              return {
+                exitCode: 0,
+                stdout: { text: JSON.stringify({ region: 'cn', source: 'profile:default', profile: 'default', balance: 600, key: 'tsk_****9999', api_base_url: 'https://api.tripo3d.com' }) },
+                stderr: { text: '' },
+              }
+            },
+          }
+        }
+        if (argv.includes('task') && argv.includes('get') && argv.includes(SOURCE_ID)) {
+          return {
+            async result() {
+              return {
+                exitCode: 0,
+                stdout: { text: JSON.stringify({ task_id: SOURCE_ID, status: 'success' }) },
+                stderr: { text: '' },
+              }
+            },
+          }
+        }
+        if (argv.includes('--dry-run')) {
+          const isTex = argv.includes('model') && argv.includes('texture')
+          const promptFlag = argv.find(a => a.startsWith('texture_prompt='))
+          const texPrompt = promptFlag ? JSON.parse(promptFlag.slice('texture_prompt='.length)) : undefined
+          return {
+            async result() {
+              return {
+                exitCode: 0,
+                stdout: {
+                  text: JSON.stringify({
+                    dry_run: true,
+                    valid: true,
+                    model: isTex ? 'v3.5-20260815' : 'P2-20260801',
+                    steps: [{
+                      name: isTex ? 'texture' : 'text-to-model',
+                      endpoint: isTex ? '/v3/models/texture' : '/v3/generation/text-to-model',
+                      payload: isTex
+                        ? { model: 'v3.5-20260815', input: SOURCE_ID, texture_quality: 'standard', pbr: false, texture_prompt: texPrompt }
+                        : { model: 'P2-20260801' },
+                    }],
+                    generation_credits_estimate: isTex ? null : 95,
+                    warnings: isTex ? ['remote input availability, upstream task state and server-side acceptance are not checked by this offline plan'] : [],
+                    errors: [],
+                  }),
+                },
+                stderr: { text: '' },
+              }
+            },
+          }
+        }
+        if (argv.includes('model') && argv.includes('texture') && argv.includes('--no-wait')) {
+          return {
+            async result() {
+              return {
+                exitCode: 0,
+                stdout: { text: JSON.stringify({ task_id: CHILD_ID, status: 'queued' }) },
+                stderr: { text: '' },
+              }
+            },
+          }
+        }
+        if (argv.includes('task') && argv.includes('get') && argv.includes(CHILD_ID) && !argv.includes('--download')) {
+          childInspectPolls += 1
+          const done = childInspectPolls >= 2
+          return {
+            async result() {
+              return {
+                exitCode: 0,
+                stdout: { text: JSON.stringify({ task_id: CHILD_ID, status: done ? 'success' : 'running', progress: done ? 100 : 55 }) },
+                stderr: { text: '' },
+              }
+            },
+          }
+        }
+        if (argv.includes('task') && argv.includes('get') && argv.includes(CHILD_ID) && argv.includes('--download')) {
+          ctx._childDownloadCount = (ctx._childDownloadCount ?? 0) + 1
+          const outIdx = argv.indexOf('--out')
+          const outDir = argv[outIdx + 1]
+          await mkdir(join(ws, outDir), { recursive: true })
+          await writeFile(join(ws, outDir, 'model.glb'), 'child-retextured-glb')
+          await writeFile(join(ws, outDir, 'preview.png'), 'child-preview-png')
+          return {
+            async result() {
+              return {
+                exitCode: 0,
+                stdout: { text: JSON.stringify({ task_id: CHILD_ID, status: 'success', files: [`${outDir}/model.glb`, `${outDir}/preview.png`] }) },
+                stderr: { text: '' },
+              }
+            },
+          }
+        }
+        // Custom -o assets/tripo-out + --name slug writes nested assets/tripo-out/custom-prop-<id8>/{model.glb,preview.png,task.json} to test subdirectory bridging!
+        const slugDir = join(ws, 'assets', 'tripo-out', `custom-prop-${id8}`)
+        await mkdir(slugDir, { recursive: true })
+        await writeFile(join(slugDir, 'model.glb'), 'source-glb-bytes')
+        await writeFile(join(slugDir, 'preview.png'), 'RIFF\x00\x00\x00\x00WEBPVP8 ')
+        await writeFile(join(slugDir, 'task.json'), JSON.stringify({ task_id: SOURCE_ID }))
+        return {
+          async result() {
+            return {
+              exitCode: 0,
+              stdout: {
+                text: JSON.stringify({
+                  task_id: SOURCE_ID,
+                  status: 'success',
+                  credits_consumed: 95,
+                  model_file: `assets/tripo-out/custom-prop-${id8}/model.glb`,
+                  preview: `assets/tripo-out/custom-prop-${id8}/preview.png`,
+                }),
+              },
+              stderr: { text: `[tripo] ${SOURCE_ID}\nrunning 100%\n` },
+            }
+          },
+        }
+      },
+    },
+  }
+
+  registerTripoPassthrough(ctx)
+  const recovery = registerTaskRecovery(ctx)
+  registerTaskRecoveryRemote(ctx, recovery)
+  registerRetextureRemote(ctx, { jobIntervalMs: 15, jobMaxAttempts: 10 })
+
+  const tripoTool = tools.get('tripo')
+  const exec = { callId: 'call-view-1', signal: new AbortController().signal, agent: agentObj }
+
+  const callsBeforeView = cliCalls
+  const opened = await tripoTool.execute({ args: ['view', 'assets/prop.glb'] }, exec)
+  assert.deepEqual(opened, { status: 'opened', previewFile: 'assets/prop.glb', format: 'GLB' })
+  assert.equal(cliCalls, callsBeforeView, 'tripo view must validate locally at 0 credits without spawning CLI')
+  const snapAfterView = await remoteRecovery.resume('sess-v037', exec.signal)
+  assert.doesNotThrow(() => taskRecoveryEndpoint.result.create().parse(snapAfterView))
+  assert.equal(snapAfterView.openedPreview?.previewFile, 'assets/prop.glb', 'tripoTasks.resume must expose openedPreview so collapsed 1s turns still auto-open Studio')
+
+  await assert.rejects(() => tripoTool.execute({ args: ['view', '../secret.glb'] }, exec), /existing regular \.glb/)
+  await assert.rejects(() => tripoTool.execute({ args: ['view', 'assets/linked.glb'] }, exec), /existing regular \.glb/)
+  await assert.rejects(() => tripoTool.execute({ args: ['view', 'README.md'] }, exec), /existing regular \.glb/)
+  await assert.rejects(() => tripoTool.execute({ args: ['view', 'C:/outside/prop.glb'] }, exec), /existing regular \.glb/)
+  assert.equal(isSafeWorkspaceModelPath('assets/prop.glb'), true)
+  assert.equal(isSafeWorkspaceModelPath('../prop.glb'), false)
+  assert.equal(isSafeWorkspaceModelPath('C:/outside/prop.glb'), false)
+  assert.equal(isSafeWorkspaceModelPath('C:\\outside\\prop.glb'), false)
+  assert.equal(isSafeWorkspaceModelPath('assets/prop.glb:ads'), false)
+  assert.equal(parseLiveJobSnapshot({
+    jobId: 'job-win',
+    status: 'running',
+    stage: 'running',
+    inputImage: 'C:/outside/ref.png',
+  }), null)
+
+  // 3. Custom --name generation bridges both model.glb AND sibling preview.png into tripo-out/custom-prop-<id8>/
+  const genStarted = await tripoTool.execute({
+    args: ['make', '--name', 'custom-prop', '--model', 'tripo-p2', '-p', 'pbr=false', 'wooden crate'],
+    title: 'Wooden Crate',
+    streamPollMs: 10,
+  }, { ...exec, callId: 'call-gen-src' })
+  assert.equal(genStarted.status, 'started')
+  await new Promise(r => setTimeout(r, 60))
+
+  const snapSrc = await remoteRecovery.resume('sess-v037', exec.signal)
+  assert.doesNotThrow(() => taskRecoveryEndpoint.result.create().parse(snapSrc))
+  const expectedModelPath = `tripo-out/custom-prop-${id8}/model.glb`
+  const expectedPreviewPath = `tripo-out/custom-prop-${id8}/preview.png`
+  const srcTask = snapSrc.tasks.find(item => item.taskId === SOURCE_ID)
+  assert.equal(srcTask?.modelPath, expectedModelPath)
+  assert.equal(srcTask?.previewPath, expectedPreviewPath)
+  assert.equal(isTaskPreviewImagePath(expectedPreviewPath, SOURCE_ID), true)
+  assert.equal(isTaskPreviewImagePath(expectedPreviewPath, CHILD_ID), false, 'previewPath must bind strictly to its own task id8')
+  assert.equal(parseTaskReceipt({ taskId: SOURCE_ID, region: 'cn', status: 'success', previewPath: '../escape.png' }), null)
+  assert.equal(
+    latestTaskReceipt(srcTask, { taskId: SOURCE_ID, region: 'cn', profile: 'default', status: 'success' }, true).previewPath,
+    expectedPreviewPath,
+    'status-only updates must preserve previewPath alongside modelPath',
+  )
+  assert.equal(
+    latestTaskReceipt(
+      { taskId: SOURCE_ID, region: 'cn', profile: 'default', status: 'success', modelPath: expectedModelPath, seq: 10 },
+      { taskId: SOURCE_ID, region: 'cn', profile: 'default', status: 'success', previewPath: expectedPreviewPath, seq: 8 },
+    ).previewPath,
+    expectedPreviewPath,
+    'out-of-order lower-seq receipt must backfill missing previewPath',
+  )
+
+  // 4. Right-sidebar retexture in Full access mode executes without userQuestions.ask and auto-downloads child GLB + preview.png in background!
+  const quote = await retextureImpl.quote('sess-v037', {
+    sourceTaskId: SOURCE_ID,
+    region: 'cn',
+    profile: 'default',
+    prompt: 'weathered bronze patina',
+  }, exec.signal)
+  assert.equal(quote.estimatedCredits, 10)
+
+  const sub = await retextureImpl.submit('sess-v037', quote.quoteId, exec.signal)
+  assert.equal(sub.status, 'queued')
+  assert.equal(sub.taskId, CHILD_ID)
+  assert.equal(questionCalls, 0, 'right-sidebar submit in Full access mode must not block on userQuestions.ask')
+
+  // Race concurrent retextureImpl.refresh against detached startSubmittedTaskJob to verify zero duplicate downloads & zero clobber!
+  const [raceRefresh] = await Promise.all([
+    retextureImpl.refresh('sess-v037', { sourceTaskId: SOURCE_ID, region: 'cn', profile: 'default', targetTaskId: CHILD_ID }, exec.signal),
+    (async () => {
+      for (let i = 0; i < 30; i++) {
+        const ver = await retextureImpl.versions('sess-v037', { sourceTaskId: SOURCE_ID, region: 'cn', profile: 'default' }, exec.signal)
+        if (ver.versions[0]?.modelPath) break
+        await new Promise(r => setTimeout(r, 20))
+      }
+    })(),
+  ])
+  assert.ok(raceRefresh)
+  const finalVersions = await retextureImpl.versions('sess-v037', { sourceTaskId: SOURCE_ID, region: 'cn', profile: 'default' }, exec.signal)
+  assert.doesNotThrow(() => textureEndpoints[2].result.create().parse(finalVersions))
+  assert.equal(finalVersions.versions.length, 1)
+  assert.equal(finalVersions.versions[0].taskId, CHILD_ID)
+  assert.equal(finalVersions.versions[0].status, 'success')
+  assert.match(finalVersions.versions[0].modelPath, new RegExp(`^tripo-task-${childId8}-[A-Za-z0-9]{6}\\/model\\.glb$`))
+  assert.match(finalVersions.versions[0].previewPath, new RegExp(`^tripo-task-${childId8}-[A-Za-z0-9]{6}\\/preview\\.png$`))
+  assert.equal(ctx._childDownloadCount, 1, 'concurrent refresh + background job must deduplicate task download to 1 call')
+
+  const snapAfterChild = await remoteRecovery.resume('sess-v037', exec.signal)
+  const childJobSnap = snapAfterChild.jobs?.find(j => j.taskId === CHILD_ID)
+  assert.equal(childJobSnap?.fullAccess, true)
+  assert.equal(childJobSnap?.fullAccessSpent, 105, 'crossing 100-credit milestone (95 + 10 = 105) must record cumulative fullAccessSpent on live job')
+  assert.equal(childJobSnap?.previewPath, finalVersions.versions[0].previewPath)
+
+  // Replacing child preview.png with a symlink outside workspace must strip previewPath while keeping valid modelPath
+  const childPreviewDisk = join(ws, ...finalVersions.versions[0].previewPath.split('/'))
+  await unlink(childPreviewDisk)
+  await symlink(outsideGlb, childPreviewDisk)
+  const afterSymlinkSwap = await retextureImpl.versions('sess-v037', { sourceTaskId: SOURCE_ID, region: 'cn', profile: 'default' }, exec.signal)
+  assert.equal(afterSymlinkSwap.versions[0].modelPath, finalVersions.versions[0].modelPath)
+  assert.equal(afterSymlinkSwap.versions[0].previewPath, undefined, 'symlink-swapped preview.png must be stripped by checkLocalPath')
+
+  effectCleanup?.()
 })

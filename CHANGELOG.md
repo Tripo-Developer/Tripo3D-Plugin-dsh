@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.7
+
+- Single native confirmation & streamlined starter workflows: update `tripo:compose`, the `Tripo 3D Creator` persona, bundled skills, and all 6 starter workflow draft prompts so clear creation requests invoke the native `tripo` tool directly (letting its parallel `whoami` + `--dry-run` preflight and single native DSH approval card—or Full access direct mode—replace redundant prose pre-questions and extra tool turns).
+- Background `ctx.jobs` & Full access parity for right-sidebar studio operations: wire right-sidebar retexturing, rigging, and motion retargeting (`tripoTexture.submit`) plus legacy quote submissions into detached `startSubmittedTaskJob` watching and `Full access` direct execution so closing the right sidebar never interrupts background completion or GLB auto-download.
+- Rendered `preview.png` thumbnails & zero-credit `tripo view` studio inspection: surface `preview.png` (`previewPath`) thumbnails on task cards and large-mesh (`> 2 MB`) loading backdrops, and allow `tripo` with `["view", "<workspace-file.glb|fbx|obj|stl>"]` to open any existing workspace 3D mesh directly inside the right-sidebar `Tripo 3D` studio at zero credits.
+
 ## 0.3.6
 
 - Non-blocking generation & real-time progress streaming: load `@deepseek-ai/dsh-tool-jobs` inside the `Tripo 3D Creator` preset (`cordis.patch.yml`) so preset sessions never fall back to foreground turn blocking, register the adaptive `tripo:compose` system-prompt section guiding DSH sessions to invoke the native `tripo` tool (defaulting general props, game assets, and web models to fast editable `tripo-p2` topology while reserving dense H-series meshes for high-detail sculpts), return `{ status: "started", jobId }` immediately so chat turns never block, auto-open the right-sidebar `Tripo 3D` studio (even when previously collapsed) as soon as a background job starts, and stream `1s` live percentage progress, stage transitions (`starting` / `uploading` / `queued` / `running` / `downloading`), and image-to-3d reference backdrops to both the chat card and studio viewport (transitioning the chat card in place to the finished asset view upon completion).

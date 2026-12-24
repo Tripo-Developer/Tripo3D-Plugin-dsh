@@ -5,7 +5,7 @@
 // `append`) without blocking the conversation turn or forcing manual polling loops.
 import { setTimeout as delay } from 'node:timers/promises'
 import { extractCliError, inspectTask, longCommandTimeoutMs, redactInlineKeys, runTripo } from './task.js'
-import { isTaskId, isTaskModelPath, isTaskProfile, parseLiveJobSnapshot, taskRegions } from './workspace.js'
+import { isTaskId, isTaskModelPath, isTaskPreviewImagePath, isTaskProfile, parseLiveJobSnapshot, taskRegions } from './workspace.js'
 
 const JOB_OUTPUT_LIMIT = 16_384
 const JOB_LABEL_MAX = 120
@@ -88,6 +88,9 @@ function serializeLiveJob(record) {
     ...(typeof record.inputImage === 'string' && record.inputImage ? { inputImage: record.inputImage } : {}),
     ...(record.status === 'success' && isTaskId(record.taskId) && isTaskModelPath(record.modelPath, record.taskId)
       ? { modelPath: record.modelPath }
+      : {}),
+    ...(record.status === 'success' && isTaskId(record.taskId) && isTaskPreviewImagePath(record.previewPath, record.taskId)
+      ? { previewPath: record.previewPath }
       : {}),
     ...(typeof record.estimatedCredits === 'number' && Number.isFinite(record.estimatedCredits) && record.estimatedCredits >= 0
       ? { estimatedCredits: record.estimatedCredits }
@@ -190,6 +193,7 @@ export async function startTripoCliJob(ctx, query, {
   argv,
   display,
   profile,
+  recordedProfile,
   region,
   label,
   model,
@@ -214,7 +218,7 @@ export async function startTripoCliJob(ctx, query, {
     command: display,
     title: label,
     region,
-    profile,
+    profile: recordedProfile ?? profile,
     model,
     inputImage,
     estimatedCredits,
@@ -225,6 +229,7 @@ export async function startTripoCliJob(ctx, query, {
     progress: undefined,
     taskId: undefined,
     modelPath: undefined,
+    previewPath: undefined,
     creditsConsumed: undefined,
     error: undefined,
     updatedAt: Date.now(),
@@ -342,7 +347,9 @@ export async function startTripoCliJob(ctx, query, {
               : undefined
             if (primary?.taskId) liveRecord.taskId = primary.taskId
             if (primary?.region) liveRecord.region = primary.region
+            if (primary?.profile) liveRecord.profile = primary.profile
             if (primary?.modelPath) liveRecord.modelPath = primary.modelPath
+            if (primary?.previewPath) liveRecord.previewPath = primary.previewPath
             liveRecord.status = 'success'
             liveRecord.stage = 'completed'
             liveRecord.progress = 100
@@ -429,6 +436,11 @@ export async function startSubmittedTaskJob(ctx, query, receipt, exec, options =
     stage: receipt.status === 'running' ? 'running' : 'queued',
     progress: receipt.progress,
     modelPath: undefined,
+    previewPath: undefined,
+    fullAccess: options.fullAccess ? true : undefined,
+    fullAccessSpent: typeof options.fullAccessSpent === 'number' && Number.isFinite(options.fullAccessSpent)
+      ? options.fullAccessSpent
+      : undefined,
     updatedAt: Date.now(),
   }
   let hooks = null
@@ -465,16 +477,20 @@ export async function startSubmittedTaskJob(ctx, query, receipt, exec, options =
               }, jobExec)
               const pct = Number.isFinite(state.progress) ? ` ${Math.round(state.progress)}%` : ''
               const line = `${state.status}${pct}`
-              if (line !== lastSig) {
+              if (line !== lastSig || state.modelPath !== liveRecord.modelPath || state.previewPath !== liveRecord.previewPath) {
                 lastSig = line
                 liveRecord.status = state.status
                 liveRecord.stage = state.status === 'success' ? 'completed' : state.status === 'queued' ? 'queued' : 'running'
                 if (Number.isFinite(state.progress)) liveRecord.progress = state.progress
                 if (state.modelPath) liveRecord.modelPath = state.modelPath
+                if (state.previewPath) liveRecord.previewPath = state.previewPath
                 liveRecord.updatedAt = Date.now()
                 if (liveRecord.jobId) putLiveJob(sessionId, liveRecord)
                 try { job.updateProgress?.(line) } catch {}
                 try { job.append?.(`[${receipt.taskId.slice(0, 8)}] ${line}${state.modelPath ? ` -> ${state.modelPath}` : ''}\n`) } catch {}
+                if (typeof options.onStateChange === 'function') {
+                  await Promise.resolve(options.onStateChange(state)).catch(() => {})
+                }
               }
               if (state.status === 'success') {
                 return { status: 'completed', result: JSON.stringify(state) }

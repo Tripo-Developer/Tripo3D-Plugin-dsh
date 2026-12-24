@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { readTaskRecoveryEntry } from './resume.js'
 import { atomicRenameWithRetry, createTripoQuery, inspectTask, resolveTripoProfile, runTripo, tripoAccountFingerprint, verifyWorkspaceRegularFile } from './task.js'
 import {
-  batchSubmitToolName, batchToolName, isRetargetPreset, isRetargetRigModel, isTaskId, latestTaskReceipt, parseTaskReceipt,
+  batchSubmitToolName, batchToolName, isRetargetPreset, isRetargetRigModel, isTaskId, isTaskPreviewImagePath, latestTaskReceipt, parseTaskReceipt,
   passthroughToolName, readBatchReceipts, readPassthroughReceipts, readTaskReceipt, retargetPresets, rigBodyTypes,
   submitToolName, taskRecoveryKey, taskToolName, validateTextureSelection,
 } from './workspace.js'
@@ -21,9 +21,10 @@ function ledgerPath(query) {
   return join(home, 'tripo-texture-versions-v1', `${key}.json`)
 }
 
-function publicReceipt({ taskId, region, profile, status, progress, modelPath, errorCode, seq }) {
+function publicReceipt({ taskId, region, profile, status, progress, modelPath, previewPath, errorCode, seq }) {
   return { taskId, region, ...(profile ? { profile } : {}), status,
     ...(progress !== undefined ? { progress } : {}), ...(modelPath ? { modelPath } : {}),
+    ...(previewPath !== undefined && status === 'success' && isTaskPreviewImagePath(previewPath, taskId) ? { previewPath } : {}),
     ...(errorCode ? { errorCode } : {}), ...(Number.isSafeInteger(seq) && seq >= 0 ? { seq } : {}) }
 }
 
@@ -144,16 +145,33 @@ function historyReceipt(session, input) {
 }
 
 async function checkLocalPath(query, receipt) {
-  if (!receipt?.modelPath) return receipt
-  const { modelPath, ...withoutPath } = receipt
+  if (!receipt?.modelPath && !receipt?.previewPath) return receipt
+  const { modelPath, previewPath, ...withoutPath } = receipt
+  let validModelPath
+  let validPreviewPath
   try {
     const root = await realpath(query.root)
-    const path = join(root, ...modelPath.split('/'))
-    if (await verifyWorkspaceRegularFile(root, path) === modelPath) return receipt
+    if (modelPath) {
+      const path = join(root, ...modelPath.split('/'))
+      if (await verifyWorkspaceRegularFile(root, path).catch(() => null) === modelPath) {
+        validModelPath = modelPath
+      }
+    }
+    if (previewPath && validModelPath) {
+      const candidatePreview = join(root, ...previewPath.split('/'))
+      if (await verifyWorkspaceRegularFile(root, candidatePreview).catch(() => null) === previewPath) {
+        validPreviewPath = previewPath
+      }
+    }
   } catch {
     // A removed, replaced or inaccessible file can be fetched again by its known task ID.
   }
-  return withoutPath
+  if (validModelPath === modelPath && validPreviewPath === previewPath) return receipt
+  return {
+    ...withoutPath,
+    ...(validModelPath ? { modelPath: validModelPath } : {}),
+    ...(validPreviewPath ? { previewPath: validPreviewPath } : {}),
+  }
 }
 
 async function findSource(query, input, groups, exact = false) {
@@ -240,6 +258,26 @@ export async function recordTextureVersion(query, details, account) {
   })
 }
 
+export async function updateRecordedTextureVersion(query, receipt, account) {
+  const accountFingerprint = tripoAccountFingerprint(account?.marker, account?.base)
+  const parsed = parseTaskReceipt(receipt)
+  if (!accountFingerprint || !parsed) return
+  const path = ledgerPath(query)
+  if (!path) return
+  await editLedger(path, groups => {
+    for (const group of groups) {
+      if (group.accountFingerprint !== accountFingerprint) continue
+      let touched = false
+      const children = group.children.map(item => {
+        if (taskRecoveryKey(item.receipt) !== taskRecoveryKey(parsed)) return item
+        touched = true
+        return { ...item, receipt: latestTaskReceipt(item.receipt, publicReceipt(parsed), true) }
+      })
+      if (touched) group.children = children
+    }
+  }).catch(() => {})
+}
+
 export async function recoverTextureSubmission(query, quoteId) {
   if (!isTaskId(quoteId)) return undefined
   for (const group of await readLedger(ledgerPath(query))) {
@@ -304,9 +342,16 @@ export async function readTextureVersions(ctx, exec, input, { refresh = false } 
       const existing = selectGroup(current, { ...source, sourceTaskId: source.taskId })
       if (existing && existing.accountFingerprint !== accountFingerprint) throw new Error('The original Tripo account changed.')
       const children = existing?.children ?? []
-      updated = { source: original, accountFingerprint, children: children.map(item => (
-        version && taskRecoveryKey(item.receipt) === taskRecoveryKey(version) ? { ...item, receipt: version } : item
-      )) }
+      const mergedSource = existing?.source ? latestTaskReceipt(existing.source, original, true) : original
+      updated = {
+        source: mergedSource,
+        accountFingerprint,
+        children: children.map(item => (
+          version && taskRecoveryKey(item.receipt) === taskRecoveryKey(version)
+            ? { ...item, receipt: latestTaskReceipt(item.receipt, version, true) }
+            : item
+        )),
+      }
       setGroup(current, updated)
     })
     return publicVersions(query, updated.source, updated.children)

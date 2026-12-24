@@ -212,7 +212,10 @@ a plan does not prove user consent.
 
 Credits are frozen the moment a task is submitted, so before running any command
 that generates or processes (`make`, `generate`, `redo`, `batch run`, `model|anim|mesh
-<step>` other than `rig-check`), show the user a plan and wait for a yes:
+<step>` other than `rig-check`), confirm the plan before spending:
+
+- **Inside DSH (`tripo` native tool):** when the user's request is clear, invoke the native `tripo` tool directly with the paid command and a short `title` — `tripo` automatically runs `whoami` and `--dry-run` in parallel and opens DSH's native confirmation card with the model, operation and credit estimate as the single confirmation step (or runs immediately with 100-credit milestone notices when the user enables Full access). Do not ask a redundant prose confirmation before calling `tripo` unless a dry-run warning conflicts with an explicit requirement or essential inputs are ambiguous.
+- **Outside DSH (standalone shell):** show the user a text plan and wait for a yes:
 
 - **input** — the prompt, image(s), file or task reference (`@last` → which task);
 - **model** — the CLI alias *and* the wire value it sends (`tripo-p2` → `P2-20260801`);
@@ -300,7 +303,7 @@ hides it); check that what ran matches what you showed, and say so if it differs
 In DSH, prefer the default 3-tool native surface whenever available:
 
 1. **`tripo_sign_in`** — host-side browser device login (`{ region: "cn" | "ov", profile? }`) when `tripo` (`["whoami"]`) reports no credentials. Never ask for raw `tsk_` keys in chat and never run `tripo login` inside sandboxed bash.
-2. **`tripo`** — unified CLI passthrough (`{ args: [...], title?, estimatedCredits? }`, omitting leading `"tripo"`). Run read-only checks (`["whoami"]`, `["balance"]`, `["files", "upload", ...]`) and `--dry-run` preflights (`["make", "...", "--model", "tripo-p2", "-p", "pbr=false", "--dry-run"]`) at zero credits. Paid commands run a parallel preflight, ask for native DSH confirmation (or execute immediately with cumulative 100-credit spend notices when the chat is set to Full access), and launch non-blockingly via `ctx.jobs` (`{ status: "started", jobId }`), streaming live percentage progress to the chat card and auto-opened right-sidebar `Tripo 3D` studio while immediately releasing the conversation turn (do not poll in a loop; wait for the automatic completion notice).
+2. **`tripo`** — unified CLI passthrough (`{ args: [...], title?, estimatedCredits? }`, omitting leading `"tripo"`). Run read-only checks (`["whoami"]`, `["balance"]`, `["files", "upload", ...]`), direct studio previews (`["view", "<workspace-file.glb|fbx|obj|stl>"]`), and `--dry-run` preflights (`["make", "...", "--model", "tripo-p2", "-p", "pbr=false", "--dry-run"]`) at zero credits. Paid commands run a parallel preflight, ask for single native DSH confirmation (or execute immediately with cumulative 100-credit spend notices when the chat is set to Full access), and launch non-blockingly via `ctx.jobs` (`{ status: "started", jobId }`), streaming live percentage progress to the chat card and auto-opened right-sidebar `Tripo 3D` studio while immediately releasing the conversation turn (do not poll in a loop; wait for the automatic completion notice).
 3. **`tripo_task`** — read-only inspection and GLB download (`{ taskId, region, profile?, download: true }`), used to check or resume known tasks across restarts without re-billing.
 
 ### Optional legacy quote & batch tools (`legacyTools: true`)
@@ -346,7 +349,7 @@ unknown outcome before proposing further paid work. Never replay the list.
 
 ## Running `tripo make`
 
-1. **Without `--no-wait`, `tripo make` is blocking.** It submits, polls, downloads, then exits. Wait for
+1. **Without `--no-wait`, standalone shell `tripo make` is blocking (inside DSH, the native `tripo` tool runs it non-blockingly via `ctx.jobs`).** In a standalone shell it submits, polls, downloads, then exits: wait for
    the process to finish. Do not re-implement polling, do not set a timeout shorter
    than the CLI's own (default 1800s), and do not treat a `task_id` appearing in the
    logs as completion. When the command outlives the shell tool's foreground timeout,

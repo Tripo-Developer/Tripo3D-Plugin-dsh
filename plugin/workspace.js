@@ -34,6 +34,25 @@ export function isTaskModelPath(path, taskId) {
   return new RegExp(`^tripo-out\\/[A-Za-z0-9][A-Za-z0-9_.-]*-${id8}\\/[A-Za-z0-9_.-]+\\.glb$`, 'i').test(path)
 }
 
+export function isTaskPreviewImagePath(path, taskId) {
+  if (typeof path !== 'string' || path.trim() !== path || path.includes('..') || !isTaskId(taskId)) return false
+  const id8 = taskId.slice(0, 8).toLowerCase()
+  if (path.startsWith(`tripo-task-${id8}-`) && /^tripo-task-[a-f0-9]{8}-[A-Za-z0-9]{6}\/[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp)$/i.test(path)) {
+    return true
+  }
+  return new RegExp(`^tripo-out\\/[A-Za-z0-9][A-Za-z0-9_.-]*-${id8}\\/[A-Za-z0-9_.-]+\\.(?:png|jpe?g|webp)$`, 'i').test(path)
+}
+
+export function isSafeWorkspaceModelPath(path) {
+  if (typeof path !== 'string' || !path || path.length > 320 || /[\u0000-\u001f:]/.test(path) || path.startsWith('/') || path.startsWith('\\')) {
+    return false
+  }
+  const ext = path.split('.').at(-1)?.toLowerCase()
+  if (!ext || !previewModelExtensions.includes(ext)) return false
+  const parts = path.split('/')
+  return parts.every(seg => seg.length > 0 && seg !== '.' && seg !== '..' && !seg.includes('\\'))
+}
+
 export function readTaskReceipt(content) {
   const text = content?.find((entry) => entry.type === 'text')?.text
   if (typeof text !== 'string') return null
@@ -62,6 +81,7 @@ export function parseTaskReceipt(result) {
     || (result.callId !== undefined && !isSafeOpaqueId(result.callId))
     || (result.progress !== undefined && (!Number.isFinite(result.progress) || result.progress < 0 || result.progress > 100))
     || (result.modelPath !== undefined && (result.status !== 'success' || !isTaskModelPath(result.modelPath, result.taskId)))
+    || (result.previewPath !== undefined && (result.status !== 'success' || !isTaskPreviewImagePath(result.previewPath, result.taskId)))
     || (result.error !== undefined && typeof result.error !== 'string')
     || (result.errorCode !== undefined && !taskErrorCodes.includes(result.errorCode))) return null
   return result
@@ -83,7 +103,7 @@ const sessionIdCodec = recoveryCodec('SessionId', value => {
 })
 
 function isSafeRelativeInputImage(path) {
-  if (typeof path !== 'string' || !path || path.length > 260 || path.includes('\0') || path.startsWith('/') || path.startsWith('\\')) {
+  if (typeof path !== 'string' || !path || path.length > 260 || /[\u0000-\u001f:]/.test(path) || path.startsWith('/') || path.startsWith('\\')) {
     return false
   }
   if (!/\.(?:png|jpe?g|webp)$/i.test(path)) return false
@@ -105,6 +125,7 @@ export function parseLiveJobSnapshot(job) {
   if (job.model !== undefined && (typeof job.model !== 'string' || job.model.length > 80)) return null
   if (job.inputImage !== undefined && !isSafeRelativeInputImage(job.inputImage)) return null
   if (job.modelPath !== undefined && (job.status !== 'success' || !isTaskId(job.taskId) || !isTaskModelPath(job.modelPath, job.taskId))) return null
+  if (job.previewPath !== undefined && (job.status !== 'success' || !isTaskId(job.taskId) || !isTaskPreviewImagePath(job.previewPath, job.taskId))) return null
   if (job.estimatedCredits !== undefined && (!Number.isFinite(job.estimatedCredits) || job.estimatedCredits < 0)) return null
   if (job.creditsConsumed !== undefined && (!Number.isFinite(job.creditsConsumed) || job.creditsConsumed < 0)) return null
   if (job.fullAccess !== undefined && typeof job.fullAccess !== 'boolean') return null
@@ -124,7 +145,12 @@ export const taskRecoveryEndpoint = {
       || value.tasks.some(task => !parseTaskReceipt(task)
         || (task.seq !== undefined && (!Number.isSafeInteger(task.seq) || task.seq < 0)))
       || (value.jobs !== undefined && (!Array.isArray(value.jobs) || value.jobs.length > 16
-        || value.jobs.some(job => !parseLiveJobSnapshot(job))))) {
+        || value.jobs.some(job => !parseLiveJobSnapshot(job))))
+      || (value.openedPreview !== undefined && (
+        !value.openedPreview || typeof value.openedPreview !== 'object' || Array.isArray(value.openedPreview)
+        || !isSafeWorkspaceModelPath(value.openedPreview.previewFile)
+        || !Number.isSafeInteger(value.openedPreview.nonce) || value.openedPreview.nonce <= 0
+      ))) {
       throw new TypeError('Invalid Tripo recovery snapshot.')
     }
     return value
@@ -366,25 +392,38 @@ export function latestTaskReceipt(previous, receipt, recovered = false) {
   const wasTerminal = terminalTaskStatuses.includes(previous.status)
   const isTerminal = terminalTaskStatuses.includes(receipt.status)
   const hasNewFile = receipt.status === 'success' && !previous.modelPath && isTaskModelPath(receipt.modelPath, receipt.taskId)
+  const hasNewPreview = receipt.status === 'success' && !previous.previewPath && isTaskPreviewImagePath(receipt.previewPath, receipt.taskId)
   // Tool cards can mount out of order. Keep the completed state and its file across a pending replay.
   if (seq < previousSeq) {
     if (isTerminal && !wasTerminal && (hasNewFile || (!recovered && !receipt.modelPath))) {
       return { ...receipt, ...(previous.errorCode ? { errorCode: previous.errorCode } : {}), seq: previous.seq }
     }
-    return previous.status === 'success' && hasNewFile ? { ...previous, modelPath: receipt.modelPath } : previous
+    if (previous.status === 'success' && (hasNewFile || hasNewPreview)) {
+      return {
+        ...previous,
+        ...(hasNewFile ? { modelPath: receipt.modelPath } : {}),
+        ...(hasNewPreview ? { previewPath: receipt.previewPath } : {}),
+      }
+    }
+    return previous
   }
-  if (seq === previousSeq && !recovered && !hasNewFile) return previous
+  if (seq === previousSeq && !recovered && !hasNewFile && !hasNewPreview) return previous
   if (wasTerminal && (['queued', 'running'].includes(receipt.status) || (recovered && receipt.status === 'unknown'))) {
     return seq > previousSeq ? { ...previous, seq } : previous
   }
   const baseNext = previous.modelPath && !receipt.modelPath && (receipt.status === 'success'
     || (receipt.status === 'unknown' && receipt.errorCode))
     ? { ...receipt, status: 'success', modelPath: previous.modelPath } : receipt
-  const next = (previous.jobId !== undefined && baseNext.jobId === undefined) || (previous.callId !== undefined && baseNext.callId === undefined)
+  const next = (previous.jobId !== undefined && baseNext.jobId === undefined)
+    || (previous.callId !== undefined && baseNext.callId === undefined)
+    || (previous.previewPath !== undefined && baseNext.previewPath === undefined && baseNext.status === 'success')
     ? {
         ...baseNext,
         ...(previous.jobId !== undefined && baseNext.jobId === undefined ? { jobId: previous.jobId } : {}),
         ...(previous.callId !== undefined && baseNext.callId === undefined ? { callId: previous.callId } : {}),
+        ...(previous.previewPath !== undefined && baseNext.previewPath === undefined && baseNext.status === 'success'
+          ? { previewPath: previous.previewPath }
+          : {}),
       }
     : baseNext
   const keys = Object.keys(next)

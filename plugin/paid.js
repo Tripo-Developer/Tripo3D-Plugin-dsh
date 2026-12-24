@@ -3,6 +3,12 @@ import { readFileSync } from 'node:fs'
 import { batchLedger, maxTasks } from './batch.js'
 import { startSubmittedTaskJob } from './jobs.js'
 import { recordSubmittedTask } from './resume.js'
+import {
+  consumeFullAccessMilestone,
+  isExplicitFullAccessPreset,
+  settleFullAccessSpendRun,
+  startFullAccessSpendRun,
+} from './service.js'
 import { createTripoQuery, discoverCliDefaultModel, resolveTripoProfile, runTripo, tripoAccountFingerprint } from './task.js'
 import {
   batchSubmitToolName, estimateToolName, isRetargetPreset, isRetargetRigModel, isTaskId, isTaskProfile,
@@ -229,7 +235,8 @@ export async function approvePaidQuote(ctx, pending, exec, questionId = 'tripo-s
   const { quote } = pending
   try {
     exec.signal.throwIfAborted()
-    if (!await requestApproval(ctx, exec, questionId, approval.question, approvalDetail(quote), approve)) {
+    const fullAccess = isExplicitFullAccessPreset(ctx, exec)
+    if (!fullAccess && !await requestApproval(ctx, exec, questionId, approval.question, approvalDetail(quote), approve)) {
       return status('cancelled', 'The user did not approve this Tripo task.')
     }
     exec.signal.throwIfAborted()
@@ -241,7 +248,7 @@ export async function approvePaidQuote(ctx, pending, exec, questionId = 'tripo-s
       return status('unavailable', 'The Tripo account changed or has insufficient credits. Confirm the account and estimate again.')
     }
     exec.signal.throwIfAborted()
-    return { status: 'approved', query, account }
+    return { status: 'approved', query, account, ...(fullAccess ? { fullAccess: true } : {}) }
   } catch {
     return exec.signal.aborted
       ? status('cancelled', 'The approval was cancelled.')
@@ -290,7 +297,10 @@ export function registerPaidTools(ctx) {
     parameters: { type: 'object', additionalProperties: false, required: ['quoteId'], properties: { quoteId: string } },
     output: {
       schema: { type: 'object', additionalProperties: false, required: ['status'],
-        properties: { status: string, taskId: string, region: regionSchema, profile: string, jobId: string, error: string },
+        properties: {
+          status: string, taskId: string, region: regionSchema, profile: string, jobId: string, error: string,
+          fullAccess: { type: 'boolean' }, fullAccessSpent: { type: 'number' },
+        },
       }, render,
     },
     async execute({ quoteId }, exec) {
@@ -306,12 +316,31 @@ export function registerPaidTools(ctx) {
 
       const approval = await approvePaidQuote(ctx, pending, exec)
       if (approval.status !== 'approved') return approval
+      const spendRun = approval.fullAccess ? startFullAccessSpendRun(pending.sessionId, pending.quote.estimatedCredits) : null
       const receipt = await dispatchPaidQuote(ctx, pending, approval)
       if (receipt.status === 'queued') {
+        let fullAccessSpent
+        if (spendRun) {
+          settleFullAccessSpendRun(pending.sessionId, spendRun, pending.quote.estimatedCredits)
+          fullAccessSpent = consumeFullAccessMilestone(pending.sessionId)
+        }
         await recordSubmittedTask(approval.query, receipt, approval.account)
-        const jobId = await startSubmittedTaskJob(ctx, approval.query, receipt, exec)
-        if (jobId) return { ...receipt, jobId }
+        const jobId = await startSubmittedTaskJob(ctx, approval.query, receipt, exec, {
+          title: `${pending.quote.operation} ${receipt.taskId.slice(0, 8)}`,
+          fullAccess: Boolean(approval.fullAccess),
+          fullAccessSpent,
+          onStateChange: async (state) => {
+            await recordSubmittedTask(approval.query, state, approval.account)
+          },
+        })
+        const spendMeta = {
+          ...(approval.fullAccess ? { fullAccess: true } : {}),
+          ...(typeof fullAccessSpent === 'number' ? { fullAccessSpent } : {}),
+        }
+        if (jobId) return { ...receipt, jobId, ...spendMeta }
+        return { ...receipt, ...spendMeta }
       }
+      if (spendRun) settleFullAccessSpendRun(pending.sessionId, spendRun, 0)
       return receipt
     },
   })
@@ -428,6 +457,7 @@ function registerBatchGenerationTools(ctx) {
     output: {
       schema: { type: 'object', additionalProperties: false, required: ['batchId', 'status'], properties: {
         ...batchIdSchema, ...accountSchema, status: string, error: string,
+        fullAccess: { type: 'boolean' }, fullAccessSpent: { type: 'number' },
         tasks: { type: 'array', items: { type: 'object', additionalProperties: false,
           required: ['index', 'status', 'region'], properties: {
             ...accountSchema, index: { type: 'number' }, status: string, error: string, taskId: string,
@@ -461,9 +491,10 @@ function registerBatchGenerationTools(ctx) {
         })) }
         await ledger.write(receipt)
         let terminal
+        const fullAccess = isExplicitFullAccessPreset(ctx, exec)
         try {
           exec.signal.throwIfAborted()
-          if (!await requestApproval(ctx, exec, 'tripo-batch-submit', approval.batchQuestion, batchApprovalDetail(quote), approveBatch)) {
+          if (!fullAccess && !await requestApproval(ctx, exec, 'tripo-batch-submit', approval.batchQuestion, batchApprovalDetail(quote), approveBatch)) {
             terminal = status('cancelled', 'The user did not approve this Tripo batch.')
           } else if (quote.expiresAt <= Date.now()) {
             terminal = status('expired', 'This batch quote expired before submission.')
@@ -473,7 +504,19 @@ function registerBatchGenerationTools(ctx) {
             : status('unavailable', 'The native approval could not finish.')
         }
         if (!terminal) {
+          const spendRun = fullAccess ? startFullAccessSpendRun(session.id, quote.estimatedCredits) : null
           terminal = await dispatchBatch(ctx, createTripoQuery(ctx, exec), pending, receipt, ledger)
+          if (spendRun) {
+            const billed = receipt.tasks.reduce((sum, task, idx) => (
+              task.status === 'queued' ? sum + (quote.items[idx]?.estimatedCredits ?? 0) : sum
+            ), 0)
+            settleFullAccessSpendRun(session.id, spendRun, billed)
+            if (billed > 0) {
+              receipt.fullAccess = true
+              const fullAccessSpent = consumeFullAccessMilestone(session.id)
+              if (typeof fullAccessSpent === 'number') receipt.fullAccessSpent = fullAccessSpent
+            }
+          }
         }
         Object.assign(receipt, terminal)
         await ledger.write(receipt)

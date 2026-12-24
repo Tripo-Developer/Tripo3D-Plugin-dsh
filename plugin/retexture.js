@@ -1,8 +1,10 @@
 import { batchLedger } from './batch.js'
+import { startSubmittedTaskJob } from './jobs.js'
 import { approvePaidQuote, dispatchPaidQuote, preparePaidQuote } from './paid.js'
 import { recordSubmittedTask } from './resume.js'
+import { consumeFullAccessMilestone, settleFullAccessSpendRun, startFullAccessSpendRun } from './service.js'
 import { createTripoQuery } from './task.js'
-import { findTextureSource, readTextureVersions, recordTextureVersion, recoverTextureSubmission } from './versions.js'
+import { findTextureSource, readTextureVersions, recordTextureVersion, recoverTextureSubmission, updateRecordedTextureVersion } from './versions.js'
 import { isTaskId, textureEndpoints, textureRemotePackage, workspaceApprovalId } from './workspace.js'
 
 const maxQuotes = 64
@@ -19,10 +21,16 @@ async function sessionExecution(ctx, sessionId, signal) {
   return { agent, signal }
 }
 
-export function registerRetextureRemote(ctx) {
+export function registerRetextureRemote(ctx, options = {}) {
   const active = new Map()
   const quotes = new Map()
+  const lifecycleAbort = new AbortController()
   let sequence = 0
+  ctx.effect?.(() => () => {
+    lifecycleAbort.abort()
+    active.clear()
+    quotes.clear()
+  })
 
   const handler = {
     async quote(sessionId, input, signal) {
@@ -115,11 +123,17 @@ export function registerRetextureRemote(ctx) {
             receipt = { ...source, ...failure('cancelled', 'This Tripo request was cancelled before submission.') }
           } else {
             attempted = true
+            const spendRun = approved.fullAccess ? startFullAccessSpendRun(sessionId, pending.quote.estimatedCredits) : null
             // Replacing an estimate cannot cancel a request already dispatched to Tripo.
             approved.query.signal = signal
             const result = await dispatchPaidQuote(ctx, pending, approved)
             receipt = { ...source, ...result }
             if (result.status === 'queued') {
+              let fullAccessSpent
+              if (spendRun) {
+                settleFullAccessSpendRun(sessionId, spendRun, pending.quote.estimatedCredits)
+                fullAccessSpent = consumeFullAccessMilestone(sessionId)
+              }
               try {
                 await recordTextureVersion(approved.query, { ...source, taskId: result.taskId, sourceSeq: entry.sourceSeq, quoteId,
                   ...(operation === 'rig' ? { rigModel: model } : {}) }, approved.account)
@@ -127,6 +141,21 @@ export function registerRetextureRemote(ctx) {
                 receipt.error = 'The task was submitted, but the model version could not be saved in this conversation.'
               }
               await recordSubmittedTask(approved.query, result, approved.account)
+              // Watch and auto-download the processing GLB in the background via ctx.jobs even if the user closes the right sidebar.
+              const detachedExec = { agent: exec.agent, signal: lifecycleAbort.signal }
+              void startSubmittedTaskJob(ctx, approved.query, result, detachedExec, {
+                intervalMs: options.jobIntervalMs,
+                maxAttempts: options.jobMaxAttempts,
+                title: `${operation ?? 'texture'} ${result.taskId.slice(0, 8)}`,
+                fullAccess: Boolean(approved.fullAccess),
+                fullAccessSpent,
+                onStateChange: async (state) => {
+                  await recordSubmittedTask(approved.query, state, approved.account)
+                  await updateRecordedTextureVersion(approved.query, state, approved.account)
+                },
+              })
+            } else if (spendRun) {
+              settleFullAccessSpendRun(sessionId, spendRun, 0)
             }
           }
         }

@@ -10,25 +10,22 @@ npm [`@vastai/tripo-dsh`](https://www.npmjs.com/package/@vastai/tripo-dsh) · no
 both Tripo regions (China mainland and international)
 
 ```text
-  user                  DeepSeek Harness (dsh)                  this plugin              Tripo
-  ────                  ──────────────────────                  ───────────              ─────
+  user                  DeepSeek Harness (dsh)                  this plugin                     Tripo
+  ────                  ──────────────────────                  ───────────                     ─────
   "make a low-poly treasure chest"
         │
         ▼
-   ┌──────────┐   catalog lists tripo-3d               ┌────────────────────────┐
-   │  agent   │ ◀── name + description ─────────────── │ index.js               │
-   │ (model)  │                                         │  ctx.skills            │
-   │          │ ── skill tool loads the body ────────▶  │   .registerProvider()  │
-   │          │ ◀── SKILL.md body ────────────────────  │  skills/*/SKILL.md     │
-   │          │                                         └────────────────────────┘
-   │          │
-   │          │ ── shell: tripo make "..." --json --yes ──────────────────────▶ ┌─────────┐
-   │          │      (blocking: submit, poll, download)                          │ Tripo   │
-   │          │ ◀── last stdout line = result JSON, plus exit code ───────────  │ API     │
-   └──────────┘                                                                  │ cn / ov │
-        │                                                                        └─────────┘
-        ▼
-   ./tripo-out/<name>-<id8>/model.glb  preview.png  task.json   (already on the user's disk)
+   ┌──────────┐   tripo:compose + tripo-3d skill        ┌───────────────────────────────┐
+   │  agent   │ ◀── non-blocking P2 workflow ───────── │ index.js / creator.js         │
+   │ (model)  │                                         │  ctx.skills + systemPrompt    │
+   │          │ ── tool: tripo ["make", ...] ────────▶ │ service.js                    │
+   │          │    1. parallel whoami + --dry-run       │  single native approval       │
+   │          │    2. single DSH approval / Full access │  (or Full access direct)      │
+   │          │ ◀── { status: "started", jobId } ────── │ jobs.js (ctx.jobs background) │ ───▶ ┌─────────┐
+   └──────────┘     (turn unblocked in ~1s;             │  streams % progress -> card   │      │ Tripo   │
+        │            user keeps chatting freely)        │  + auto-opens right-sidebar   │ ◀─── │ API     │
+        ▼                                               │    Tripo 3D studio            │      │ cn / ov │
+   ./tripo-out/<name>-<id8>/model.glb  preview.png      └───────────────────────────────┘      └─────────┘
 ```
 
 Runtime behavior (setup, device login, plan and confirmation, exit codes, result JSON, credit
@@ -65,7 +62,7 @@ Only `plugin/` is published; its `files` allowlist keeps everything else out of 
 
 ## Install and verify
 
-Version **0.3.6** requires DSH `>=0.2.2-rc.5 <0.4.0`. Inside DSH, `tripo-cli` (`0.11.6`) and the settings schema are bundled directly into `plugin/dist/` so `plugin/package.json` carries zero runtime `dependencies` and works out of the box inside `workspace-write` sandboxes. Outside DSH, the latest `tripo-cli` is required: run `tripo --version` and
+Version **0.3.7** requires DSH `>=0.2.2-rc.5 <0.4.0`. Inside DSH, `tripo-cli` (`0.11.6`) and the settings schema are bundled directly into `plugin/dist/` so `plugin/package.json` carries zero runtime `dependencies` and works out of the box inside `workspace-write` sandboxes. Outside DSH, the latest `tripo-cli` is required: run `tripo --version` and
 compare it with `npm view tripo-cli version`; if it is missing or older, stop and,
 with the user's consent, install `npm install -g tripo-cli@latest`, then check the
 version again.
@@ -77,17 +74,17 @@ P2 is the P-series default and costs more credits than H/P1, P1 is used only whe
 the user names it or picks it as the lower cost option, fees may be **not estimated**,
 and a plan is not a server-enforced authorization gate.
 
-In the desktop app, open **Plugins → Add plugin**, enter `@vastai/tripo-dsh@0.3.6`,
+In the desktop app, open **Plugins → Add plugin**, enter `@vastai/tripo-dsh@0.3.7`,
 choose **Install**, then **Enable now**. The equivalent Desktop profile command is:
 
 ```bash
-dsh plugin --profile desktop add @vastai/tripo-dsh@0.3.6
+dsh plugin --profile desktop add @vastai/tripo-dsh@0.3.7
 ```
 
 For the Web profile:
 
 ```bash
-dsh plugin --profile web add @vastai/tripo-dsh@0.3.6
+dsh plugin --profile web add @vastai/tripo-dsh@0.3.7
 
 # From GitHub for the bundled skills (the workspace client requires a built package)
 dsh plugin --profile web add "github:Tripo-Developer/Tripo3D-Plugin-dsh#path:/plugin"
@@ -255,11 +252,11 @@ publish within two days, so push the first tag right after binding.
 
 For scoped releases, commit the version in `plugin/package.json` and push a matching
 `tripo-dsh-v<version>` tag on the verified release commit. The older `v0.2.0` tag
-belongs to the unscoped `tripo-dsh` package. For `@vastai/tripo-dsh@0.3.6` use:
+belongs to the unscoped `tripo-dsh` package. For `@vastai/tripo-dsh@0.3.7` use:
 
 ```bash
-git tag tripo-dsh-v0.3.6
-git push origin tripo-dsh-v0.3.6
+git tag tripo-dsh-v0.3.7
+git push origin tripo-dsh-v0.3.7
 ```
 
 [`publish.yml`](.github/workflows/publish.yml) validates the plugin, checks that the tag matches
