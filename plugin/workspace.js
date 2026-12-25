@@ -106,9 +106,10 @@ function isSafeRelativeInputImage(path) {
   if (typeof path !== 'string' || !path || path.length > 260 || /[\u0000-\u001f:]/.test(path) || path.startsWith('/') || path.startsWith('\\')) {
     return false
   }
-  if (!/\.(?:png|jpe?g|webp)$/i.test(path)) return false
   const parts = path.split('/')
-  return parts.every(seg => seg.length > 0 && seg !== '.' && seg !== '..' && !seg.includes('\\'))
+  if (!parts.every(seg => seg.length > 0 && seg !== '.' && seg !== '..' && !seg.includes('\\'))) return false
+  const leaf = parts.at(-1)
+  return /\.(?:png|jpe?g|webp)$/i.test(leaf) || !leaf.includes('.')
 }
 
 export function parseLiveJobSnapshot(job) {

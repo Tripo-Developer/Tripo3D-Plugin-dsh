@@ -2437,4 +2437,54 @@ test('v0.3.8 regressions: WebP preview.webp magic-byte naming, extension-less DS
   liveAgents.set('sess-v038', agentObj)
   const afterNewTaskSnap = await remoteRecovery.resume('sess-v038', exec.signal)
   assert.equal(afterNewTaskSnap.openedPreview, undefined, 'submitting/recording a new task must clear stale openedPreview')
+
+  // 5. v0.3.9: resolveInputImageForJob stages extension-less $DSH_HOME/attachments/v1/objects/<2hex>/<64hex> & extension-less workspace images for live backdrop thumbnails
+  const attachHash = 'ab' + 'c'.repeat(62)
+  const attachDir = join(dshHome, 'attachments', 'v1', 'objects', 'ab')
+  await mkdir(attachDir, { recursive: true })
+  const attachPath = join(attachDir, attachHash)
+  await writeFile(attachPath, webpBytes)
+  await writeFile(join(ws, 'raw_ref_image'), webpBytes)
+
+  let capturedJobs = []
+  const jobCtx = {
+    ...ctx,
+    tools: { register(def) { tools.set(`job_${def.name}`, def) } },
+    userQuestions: { ask: async () => ({ answers: [{ selected: ['Submit Tripo task'] }] }) },
+    sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: ws }) },
+    jobs: {
+      async start(spec) {
+        const id = `job-${capturedJobs.length + 1}`
+        capturedJobs.push({ id, spec })
+        return id
+      },
+    },
+    shell: {
+      resolve: (spec) => spec,
+      async execute(spec) {
+        const b64 = String(spec.command).match(/--dsh-argv-b64\s+([A-Za-z0-9_-]+)/)?.[1]
+        const argv = b64 ? JSON.parse(Buffer.from(b64, 'base64url').toString('utf8')) : []
+        if (argv.includes('--dry-run')) {
+          return {
+            async result() {
+              return { exitCode: 0, stdout: { text: JSON.stringify({ dry_run: true, valid: true, generation_credits_estimate: 20, steps: [{ endpoint: '/v3/generation/image-to-model' }] }) }, stderr: { text: '' } }
+            },
+          }
+        }
+        return ctx.shell.execute(spec)
+      },
+    },
+  }
+  registerTripoPassthrough(jobCtx)
+  const jobTripo = tools.get('job_tripo')
+  const startedAttach = await jobTripo.execute({ args: ['make', attachPath] }, exec)
+  assert.equal(startedAttach.status, 'started')
+  const liveAttach = listSessionTripoJobs('sess-v038').find(j => j.jobId === startedAttach.jobId)
+  assert.equal(liveAttach?.inputImage, `tripo-out/.inputs/${attachHash.slice(0, 16)}.webp`, 'extension-less DSH chat image attachment must stage into tripo-out/.inputs/<hash16>.webp for live progress thumbnail')
+
+  const startedRawWs = await jobTripo.execute({ args: ['make', 'raw_ref_image'] }, exec)
+  assert.equal(startedRawWs.status, 'started')
+  const liveRawWs = listSessionTripoJobs('sess-v038').find(j => j.jobId === startedRawWs.jobId)
+  assert.equal(liveRawWs?.inputImage, 'raw_ref_image', 'extension-less workspace image must pass parseLiveJobSnapshot and stream as inputImage')
+  disposeAllTripoJobs()
 })

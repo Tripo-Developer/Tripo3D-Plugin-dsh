@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.9
+
+- Extension-less live reference-image backdrop parity: extend `resolveInputImageForJob` and `isSafeRelativeInputImage` to sniff magic bytes on extension-less workspace images and symlink-safely stage `$DSH_HOME/attachments/v1/objects/<2hex>/<64hex>` chat image attachments into `tripo-out/.inputs/` so live `0%–99%` generation progress cards and the right-sidebar studio display reference thumbnails immediately for pasted chat images.
+
 ## 0.3.8
 
 - DSH runtime boundary & asset format parity: sniff magic bytes during bundled `tripo-cli` artifact downloads so WebP renders are saved as `preview.webp` (eliminating `IMAGE_TYPE_MISMATCH` in DSH `read_image`), sniff extension-less DSH chat image/GLB attachments (`$DSH_HOME/attachments/v1/objects/...`) across input detection and multipart uploads, redirect `.tripo/context.json` into `$TRIPO_HOME/context.json` (keeping user Git repositories clean), suppress desktop `osascript`/`notify-send` popups inside DSH sandboxes, and support `.fbx`, `.obj`, and `.stl` task outputs (including `--for game-mobile`, `--for game-pc`, and `--for print`) across workspace bridging, studio auto-open, and `tripo_task` downloads.

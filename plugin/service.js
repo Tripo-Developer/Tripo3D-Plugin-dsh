@@ -1,7 +1,7 @@
 // Public Cordis host service (`ctx.provide('tripo', service)`) and the unified
 // `tripo` CLI passthrough tool (with native approval + `ctx.jobs` background streaming).
 import { constants as fsConstants, readFileSync } from 'node:fs'
-import { copyFile, lstat, mkdir, readFile, realpath, unlink } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { setLiveJobFullAccessSpent, startTripoCliJob } from './jobs.js'
 import { clearSessionPreviewOpen, recordSessionPreviewOpen, recordSubmittedTask } from './resume.js'
@@ -412,20 +412,85 @@ function extractPositionalTargets(argv) {
   return targets
 }
 
-async function resolveInputImageForJob(workspaceRoot, argv) {
+async function sniffLocalImageExtension(filePath) {
+  let fh
+  try {
+    fh = await open(filePath, 'r')
+    const buf = Buffer.alloc(12)
+    const { bytesRead } = await fh.read(buf, 0, 12, 0)
+    if (bytesRead >= 12 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+      && buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) {
+      return 'webp'
+    }
+    if (bytesRead >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+      && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+      return 'png'
+    }
+    if (bytesRead >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+      return 'jpg'
+    }
+  } catch {} finally {
+    await fh?.close().catch(() => {})
+  }
+  return null
+}
+
+async function resolveInputImageForJob(workspaceRoot, argv, { dshHome, writable = false } = {}) {
   if (!['make', 'generate'].includes(argv[0]) || typeof workspaceRoot !== 'string' || !isAbsolute(workspaceRoot)) {
     return undefined
   }
-  const candidates = extractPositionalTargets(argv).filter(
-    item => /\.(?:png|jpe?g|webp)$/i.test(item) && !/^[a-z][\w+.-]*:/i.test(item),
-  )
+  const candidates = extractPositionalTargets(argv).filter(item => (
+    typeof item === 'string'
+    && item.trim().length > 0
+    && !isTaskId(item)
+    && !/^[a-z]{2,}[\w+.-]*:/i.test(item)
+    && !/\.(?:glb|fbx|obj|stl|usdz|3mf|json|jsonl|ya?ml)$/i.test(item)
+  ))
   if (candidates.length === 0) return undefined
   try {
     const canonicalRoot = await realpath(workspaceRoot)
+    const canonicalAttachRoot = (writable && typeof dshHome === 'string' && isAbsolute(dshHome))
+      ? await realpath(join(dshHome, 'attachments', 'v1', 'objects')).catch(() => null)
+      : null
     for (const raw of candidates) {
+      const hasKnownImageExt = /\.(?:png|jpe?g|webp)$/i.test(raw)
+      const looksLikePath = hasKnownImageExt
+        || isAbsolute(raw)
+        || /^[A-Za-z]:[\\/]/.test(raw)
+        || raw.includes('/')
+        || raw.includes('\\')
+        || !/\s/.test(raw)
+      if (!looksLikePath) continue
       const abs = isAbsolute(raw) ? resolve(raw) : resolve(canonicalRoot, raw)
       const rel = await verifyWorkspaceRegularFile(canonicalRoot, abs)
-      if (rel && /\.(?:png|jpe?g|webp)$/i.test(rel)) return rel
+      if (rel) {
+        if (/\.(?:png|jpe?g|webp)$/i.test(rel)) return rel
+        if (!extname(rel) && await sniffLocalImageExtension(abs)) return rel
+        continue
+      }
+      if (canonicalAttachRoot && isAbsolute(raw)) {
+        const st = await lstat(abs).catch(() => null)
+        if (!st || st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > 20 * 1024 * 1024) continue
+        const realAbs = await realpath(abs).catch(() => null)
+        if (!realAbs) continue
+        const relAttach = relative(canonicalAttachRoot, realAbs).replace(/\\/g, '/')
+        if (!/^[0-9a-f]{2}\/[0-9a-f]{64}$/i.test(relAttach)) continue
+        const sniffedExt = await sniffLocalImageExtension(realAbs)
+        if (!sniffedExt) continue
+        const inputsDir = await ensureSafeWorkspaceSubdir(canonicalRoot, 'tripo-out', '.inputs')
+        if (!inputsDir) continue
+        const leafName = `${relAttach.slice(3, 19).toLowerCase()}.${sniffedExt}`
+        const stagedAbs = join(inputsDir, leafName)
+        const stagedRel = `tripo-out/.inputs/${leafName}`
+        const existingStaged = await lstat(stagedAbs).catch(() => null)
+        if (existingStaged && !existingStaged.isSymbolicLink() && existingStaged.isFile() && existingStaged.size === st.size
+          && await verifyWorkspaceRegularFile(canonicalRoot, stagedAbs) === stagedRel) {
+          return stagedRel
+        }
+        if (await copyRegularFileSafely(canonicalRoot, realAbs, stagedAbs)) {
+          return stagedRel
+        }
+      }
     }
   } catch {}
   return undefined
@@ -1034,7 +1099,10 @@ export async function executeTripoCommand(ctx, rawInput, exec) {
   }
 
   const effectiveTitle = deriveDefaultJobTitle(argv, title)
-  const inputImage = await resolveInputImageForJob(query.root, argv)
+  const inputImage = await resolveInputImageForJob(query.root, argv, {
+    dshHome: query.dshEnv?.DSH_HOME,
+    writable: kind.paid && query.policy?.mode !== 'read-only',
+  })
   const execArgv = kind.paid ? ['--yes', '--no-open', ...argv] : argv
 
   // 3. Background execution via ctx.jobs when long-running and supported by the host.
