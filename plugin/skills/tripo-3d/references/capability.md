@@ -175,9 +175,9 @@ The last stdout line of a chained `tripo make ... --json` run:
     { "task_id": "<convert>", "type": "convert_model", "credits_consumed": 5 }
   ],
   "output_dir": "tripo-out/knight-1a2b3c4d",
-  "files": ["model.fbx", "preview.png", "task.json"],
+  "files": ["model.fbx", "preview.webp", "task.json"],
   "model_file": ".../model.fbx",
-  "preview": ".../preview.png",
+  "preview": ".../preview.webp",
   "source_task_id": "<generation>",
   "chain": [
     { "task_id": "<texture>", "type": "texture_model", "credits_consumed": 30 },
@@ -206,7 +206,7 @@ The last stdout line of a chained `tripo make ... --json` run:
 | `--profile <name>` / `tripo use <name>` | several accounts: one-shot override on any command (`TRIPO_PROFILE` env works too) / switch the active profile. An unknown profile exits 3 with the fix in the message — do not retry blindly |
 | `tripo docs --topic <topic>`     | full docs: `commands/make` `commands/generate` `commands/process` `commands/task` `commands/account` `commands/batch` `commands/view` `examples/<scenario>` `common-errors` |
 
-`tripo view` opens a local browser viewer for humans — read `preview.png` instead.
+In a standalone terminal `tripo view` opens a local browser viewer; through the DSH native `tripo` tool, `["view", "<workspace-mesh>"]` opens an existing workspace mesh in the right-sidebar 3D studio at zero credits, and for agent visual checks read the JSON `preview` image path (`preview.webp` or `preview.png`).
 `tripo ai` is the interactive wizard/LLM planner for humans in a terminal — use
 `tripo make --for <scenario>`, which is deterministic and needs no LLM. `tripo mcp`
 starts the CLI's own MCP server; it is not part of this plugin, do not configure it.

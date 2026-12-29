@@ -33,21 +33,33 @@ test('assembles native byte windows only after the complete-file cap rejects the
   assert.equal(result.value.version, 'stable')
 })
 
-test('only indexes saved Tripo downloads paired with their exact tool calls', () => {
+test('only indexes saved Tripo downloads paired with their exact tool calls or 0.2.3 tripo-asset commands', () => {
   const modelPath = 'tripo-task-2121a32d-abc123/model.glb'
+  const otherModelPath = 'tripo-task-08ffa228-def456/model.glb'
   const receipt = { ...request, modelPath, status: 'success' }
+  const legacyReceipt = { taskId: otherTaskId, region: 'cn', profile: 'studio', modelPath: otherModelPath, status: 'success', prompt: 'bronze shield' }
   const call = (seq, name) => ({ event: { seq, type: 'tool/call', data: { name, callId: String(seq) } } })
-  const result = (seq, callId, value, isError = false) => ({
+  const result = (seq, callId, value, isError = false, useSourceCallId = false) => ({
     event: { seq, time: seq, type: 'tool/result', data: {
-      message: { toolCallId: String(callId), isError, content: [{ type: 'text', text: JSON.stringify(value) }] },
+      message: {
+        ...(useSourceCallId ? { source: { callId: String(callId) } } : { toolCallId: String(callId) }),
+        isError,
+        content: [{ type: 'text', text: JSON.stringify(value) }],
+      },
     } },
   })
   assert.deepEqual(readAssetHistory([
     call(1, 'another_plugin'), result(2, 1, receipt),
-    call(3, 'tripo_task'), result(4, 3, receipt),
+    call(3, 'tripo_task'), result(4, 3, receipt, false, true),
     call(5, 'tripo_batch'), result(6, 5, { tasks: [{ ...receipt, modelPath: '../secret.glb' }, receipt] }),
     call(7, 'tripo_task'), result(8, 7, receipt, true),
-  ]), [{ ...receipt, seq: 6, time: 6 }])
+    { event: { seq: 9, type: 'command/run', data: { name: 'tripo', commandId: 'cmd-1' } } },
+    { event: { seq: 10, time: 10, type: 'command/done', data: { commandId: 'cmd-1', text: `tripo-asset ${JSON.stringify(legacyReceipt)}` } } },
+    { event: { seq: 11, time: 11, type: 'command/done', data: { commandId: 'untracked', text: `tripo-asset ${JSON.stringify(receipt)}` } } },
+  ]), [
+    { ...receipt, seq: 6, time: 6 },
+    { ...legacyReceipt, seq: 10, time: 10 },
+  ])
 })
 
 test('GLB document addresses preserve paths and cannot switch the source session', () => {

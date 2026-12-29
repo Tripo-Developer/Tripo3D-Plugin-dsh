@@ -35,12 +35,62 @@
 - One-stop Plugin Settings & Studio onboarding: add browser sign-in, `0600` local API key hosting, live credit balance and official top-up links (`developers.tripo3d.com` / `developers.tripo3d.ai`) in Plugin Settings and the right-sidebar `Tripo 3D` header, plus 4 starter workflow cards and a 0-credit rigged 3D sample.
 - Engine context & multi-format 3D viewer: preview `GLB`, `FBX`, `OBJ` and `STL` files in the lazy `client.viewer.js` chunk with Textured / Clay / Wireframe modes, sync `H3.5` (`v3.5-20261108`), smart retopology `v3.0` (`smart_uv=true`), and `<= 100,000`-face rigging preflight guidance, and auto-detect Unity, Unreal, Godot, Three.js, Blender and 3D-printing workspace markers.
 
+## 0.2.3
+
+- The asset page asks DSH to read the six newest conversations, or the chosen
+  source conversation, again when their saved asset index is missing, so results
+  from conversations saved before 0.2.1 appear.
+- Asset cards show the prompt, or the operation and a short task ID, with the
+  source conversation and date; the full task ID is the tooltip. A prompt from
+  `tripo_estimate` or `tripo_batch_estimate` now stays with the task that
+  downloads its model.
+- A card whose files are no longer in the conversation workspace says so instead
+  of showing an empty preview.
+- The right workspace records a download with `/tripo ready` only after DSH has
+  checked its files, and only when the asset index lacks those paths or labels.
+  The conversation no longer shows these records.
+- The asset page has more spacing and cards with a fixed preview ratio and
+  truncated text. The source picker shows how many models each conversation
+  holds and leaves out conversations whose asset index has none.
+- Buttons, dropdowns, checkboxes, the reference image chooser, and the
+  fullscreen approval use DSH's own components, so they follow its light and dark
+  themes. Clicking outside the fullscreen approval now dismisses it, as Escape
+  already did.
+
+## 0.2.2
+
+- The `tripo_next_step` action card has a header with the step and its status,
+  padded content, and a left-aligned expand toggle.
+- The skill asks for a one- or two-sentence card brief with the list price,
+  without internal terms.
+
 ## 0.2.1
 
 - Drop retired models: generation and texture `tripo-v2.5` (`v2.5-20250123`),
   segmentation `v1.0-20250506` (segment is `v2.0-20260430` only) and image models
   `chat_image_1` / `chat_image_1.5`; tripo-cli 0.11.5 rejects them. Rig `rig-v2.5`
   (`v2.5-20260210`) and mesh completion `v1.0-20250506` are unchanged.
+- The native estimate and batch estimate tools accept H3.5 (`tripo-v3.5`,
+  `v3.5-20261108`) next to `tripo-v3.1` and `tripo-p2`; P2 stays the default.
+  Quoting H3.5 needs tripo-cli 0.11.6, which adds the model and its list price.
+- The right sidebar works as a Tripo studio: generate from a prompt or from
+  one to four images, then texture, rig, animate, decimate, segment, or export
+  the selected model. Downloads keep `preview.png` and a non-GLB export path.
+  Panel submissions notify the model and, when the host exposes session
+  commands, are also recorded with `/tripo`. Finished downloads fold into a
+  `tripoAssets` session projection that the asset page reads.
+- The preview switches between textured, clay and normal display, studio or flat
+  lighting, a light background and auto-rotate, and saves the current view as a
+  snapshot beside the model with `/tripo snapshot`.
+- Drop or paste images into the generate form. Right-click an image or an image
+  file to generate a model from it, or a GLB/FBX from a Tripo task to open it in
+  the studio.
+- `/tripo` records show as cards in the conversation. Running tasks appear above
+  the input box and as a badge in the session list.
+- After a result, the model can offer one paid next step as a `tripo_next_step`
+  action card. A click prices the step and asks for the usual native approval
+  before anything is submitted.
+- `engines.dsh` is `>=0.2.2-rc.5 <0.4.0`, tested on 0.3.0-rc.1. The Tripo preset includes the present tool.
 
 ## 0.2.0
 

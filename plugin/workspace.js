@@ -454,22 +454,60 @@ export function readPassthroughReceipts(content) {
   }
 }
 
+export function readTripoAssetLine(text) {
+  if (typeof text !== 'string') return null
+  const line = text.split('\n').find((item) => item.startsWith('tripo-asset '))
+  if (!line) return null
+  try {
+    const value = JSON.parse(line.slice('tripo-asset '.length))
+    const receipt = parseTaskReceipt(value)
+    if (!receipt?.modelPath) return null
+    return {
+      ...receipt,
+      ...(typeof value.prompt === 'string' && value.prompt.trim() ? { prompt: value.prompt.trim() } : {}),
+      ...(typeof value.operation === 'string' ? { operation: value.operation } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
 export function readAssetHistory(records) {
   const calls = new Map()
+  const commands = new Set()
   const assets = new Map()
+  const recordAsset = (receipt, event) => {
+    if (!receipt?.modelPath) return
+    const key = taskRecoveryKey(receipt)
+    const previous = assets.get(key)
+    const merged = previous ? latestTaskReceipt(previous, receipt) : receipt
+    assets.set(key, {
+      ...(typeof previous?.prompt === 'string' ? { prompt: previous.prompt } : {}),
+      ...(typeof previous?.operation === 'string' ? { operation: previous.operation } : {}),
+      ...merged,
+      ...(typeof receipt.prompt === 'string' ? { prompt: receipt.prompt } : {}),
+      ...(typeof receipt.operation === 'string' ? { operation: receipt.operation } : {}),
+      seq: event.seq,
+      time: event.time ?? previous?.time,
+    })
+  }
   for (const { event } of records) {
     if (event?.type === 'tool/call') {
-      calls.set(event.data.callId, event.data.name)
+      if (event.data?.callId !== undefined) calls.set(String(event.data.callId), event.data.name)
     } else if (event?.type === 'tool/result') {
-      const { message } = event.data
-      if (message.isError) continue
-      const name = calls.get(message.toolCallId)
-      const receipts = name === batchToolName ? readBatchReceipts(message.content)
+      const message = event.data?.message
+      if (!message || message.isError) continue
+      const callId = message.source?.callId ?? message.toolCallId
+      const name = callId === undefined ? undefined : calls.get(String(callId))
+      const receipts = name === batchToolName || name === batchSubmitToolName ? readBatchReceipts(message.content)
         : name === passthroughToolName ? readPassthroughReceipts(message.content)
-        : name === taskToolName ? [readTaskReceipt(message.content)] : []
-      for (const receipt of receipts) {
-        if (receipt?.modelPath) assets.set(taskRecoveryKey(receipt), { ...receipt, seq: event.seq, time: event.time })
-      }
+        : name === taskToolName || name === submitToolName ? [readTaskReceipt(message.content)] : []
+      for (const receipt of receipts) recordAsset(receipt, event)
+    } else if (event?.type === 'command/run' && event.data?.name === 'tripo' && event.data.commandId !== undefined) {
+      commands.add(String(event.data.commandId))
+    } else if (event?.type === 'command/done' && event.data?.commandId !== undefined && commands.has(String(event.data.commandId))) {
+      const asset = readTripoAssetLine(event.data.text)
+      if (asset) recordAsset(asset, event)
     }
   }
   return [...assets.values()]
