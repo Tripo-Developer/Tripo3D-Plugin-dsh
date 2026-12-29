@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
+import { listSessionTripoJobs } from './jobs.js'
 import { readTaskRecoveryEntry } from './resume.js'
-import { createTripoQuery, inspectTask, resolveTripoProfile, runTripo, tripoAccountFingerprint } from './task.js'
+import { atomicRenameWithRetry, createTripoQuery, inspectTask, resolveTripoProfile, runTripo, tripoAccountFingerprint, verifyWorkspaceRegularFile } from './task.js'
 import {
-  batchSubmitToolName, batchToolName, isRetargetPreset, isRetargetRigModel, isTaskId, latestTaskReceipt, parseTaskReceipt,
-  readBatchReceipts, readTaskReceipt, retargetPresets, rigBodyTypes, submitToolName, taskRecoveryKey, taskToolName, validateTextureSelection,
+  batchSubmitToolName, batchToolName, isRetargetPreset, isRetargetRigModel, isTaskId, isTaskPreviewImagePath, latestTaskReceipt, parseTaskReceipt,
+  passthroughToolName, readBatchReceipts, readPassthroughReceipts, readTaskReceipt, retargetPresets, rigBodyTypes,
+  submitToolName, taskRecoveryKey, taskToolName, validateTextureSelection,
 } from './workspace.js'
 
 const empty = { versions: [] }
@@ -20,30 +22,23 @@ function ledgerPath(query) {
   return join(home, 'tripo-texture-versions-v1', `${key}.json`)
 }
 
-function publicReceipt({ taskId, region, profile, status, progress, modelPath, previewPath, exportPath, errorCode, seq, operation, prompt }) {
-  const text = typeof prompt === 'string' && prompt.length <= 1000 ? prompt : undefined
+function publicReceipt({ taskId, region, profile, status, progress, modelPath, previewPath, errorCode, seq }) {
   return { taskId, region, ...(profile ? { profile } : {}), status,
     ...(progress !== undefined ? { progress } : {}), ...(modelPath ? { modelPath } : {}),
-    ...(previewPath ? { previewPath } : {}), ...(exportPath ? { exportPath } : {}),
-    ...(errorCode ? { errorCode } : {}), ...(Number.isSafeInteger(seq) && seq >= 0 ? { seq } : {}),
-    ...(typeof operation === 'string' ? { operation } : {}), ...(text ? { prompt: text } : {}) }
+    ...(previewPath !== undefined && status === 'success' && isTaskPreviewImagePath(previewPath, taskId) ? { previewPath } : {}),
+    ...(errorCode ? { errorCode } : {}), ...(Number.isSafeInteger(seq) && seq >= 0 ? { seq } : {}) }
 }
 
 function validVersionOperation({ operation, bodyType, rigModel, preset }) {
   if (operation === 'rig') return rigBodyTypes.includes(bodyType) && preset === undefined && (rigModel === undefined || isRetargetRigModel(rigModel, bodyType))
   if (operation === 'retarget') return bodyType === undefined && rigModel === undefined && isRetargetPreset(preset)
-  if (operation === 'decimate' || operation === 'segment' || operation === 'convert') {
-    return bodyType === undefined && rigModel === undefined && preset === undefined
-  }
   return (operation === undefined || operation === 'texture') && bodyType === undefined && rigModel === undefined && preset === undefined
 }
 
-function publicOperation({ operation, bodyType, preset, spec, faceLimit, format, quality }) {
-  if (operation === 'rig') return { operation, bodyType, ...(spec ? { spec } : {}) }
+function publicOperation({ operation, bodyType, preset }) {
+  if (operation === 'rig') return { operation, bodyType }
   if (operation === 'retarget') return { operation, preset }
-  if (operation === 'decimate') return { operation, faceLimit }
-  if (operation === 'segment' || operation === 'convert') return { operation, ...(format ? { format } : {}) }
-  return quality && quality !== 'standard' ? { quality } : {}
+  return {}
 }
 
 function rigPermitsPreset(rig, preset) {
@@ -57,7 +52,7 @@ function validLedgerGroup(group) {
     const { receipt, quoteId, operation, preset, inputTaskId } = child ?? {}
     if (!parseTaskReceipt(receipt) || receipt.region !== group.source.region || receipt.profile !== group.source.profile
       || !validVersionOperation(child) || earlier.has(receipt.taskId.toLowerCase()) || (quoteId !== undefined && !isTaskId(quoteId))) return false
-    if (['rig', 'retarget', 'decimate', 'segment', 'convert'].includes(operation)) {
+    if (operation === 'rig' || operation === 'retarget') {
       if (!isTaskId(inputTaskId) || !earlier.has(inputTaskId.toLowerCase())) return false
       if (operation === 'retarget' && !rigPermitsPreset(earlier.get(inputTaskId.toLowerCase()), preset)) return false
     } else if (inputTaskId !== undefined) {
@@ -100,7 +95,7 @@ async function editLedger(path, update) {
     const temporary = `${path}.${randomUUID()}.tmp`
     try {
       await writeFile(temporary, JSON.stringify(groups), { flag: 'wx', mode: 0o600, flush: true })
-      await rename(temporary, path)
+      await atomicRenameWithRetry(temporary, path)
     } finally {
       await unlink(temporary).catch(() => {})
     }
@@ -140,6 +135,7 @@ function historyReceipt(session, input) {
       const { message } = event.data
       const name = calls.get(String(message.source?.callId ?? message.toolCallId))
       const matches = name === batchToolName || name === batchSubmitToolName ? readBatchReceipts(message.content)
+        : name === passthroughToolName ? readPassthroughReceipts(message.content)
         : name === taskToolName || name === submitToolName ? [readTaskReceipt(message.content)] : []
       for (const receipt of matches) {
         if (receipt && taskRecoveryKey(receipt) === key) best = latestTaskReceipt(best, publicReceipt({ ...receipt, seq: event.seq }))
@@ -149,29 +145,34 @@ function historyReceipt(session, input) {
   return best
 }
 
-async function localFile(root, relative) {
-  try {
-    const path = join(root, relative)
-    return (await lstat(path)).isFile() && await realpath(path) === path
-  } catch {
-    return false
-  }
-}
-
 async function checkLocalPath(query, receipt) {
-  if (!receipt?.modelPath && !receipt?.previewPath && !receipt?.exportPath) return receipt
-  let root
+  if (!receipt?.modelPath && !receipt?.previewPath) return receipt
+  const { modelPath, previewPath, ...withoutPath } = receipt
+  let validModelPath
+  let validPreviewPath
   try {
-    root = await realpath(query.root)
+    const root = await realpath(query.root)
+    if (modelPath) {
+      const path = join(root, ...modelPath.split('/'))
+      if (await verifyWorkspaceRegularFile(root, path).catch(() => null) === modelPath) {
+        validModelPath = modelPath
+      }
+    }
+    if (previewPath && validModelPath) {
+      const candidatePreview = join(root, ...previewPath.split('/'))
+      if (await verifyWorkspaceRegularFile(root, candidatePreview).catch(() => null) === previewPath) {
+        validPreviewPath = previewPath
+      }
+    }
   } catch {
-    const { modelPath, previewPath, exportPath, ...withoutFiles } = receipt
-    return withoutFiles
+    // A removed, replaced or inaccessible file can be fetched again by its known task ID.
   }
-  const next = { ...receipt }
-  if (next.modelPath && !await localFile(root, next.modelPath)) delete next.modelPath
-  if (next.previewPath && !await localFile(root, next.previewPath)) delete next.previewPath
-  if (next.exportPath && !await localFile(root, next.exportPath)) delete next.exportPath
-  return next
+  if (validModelPath === modelPath && validPreviewPath === previewPath) return receipt
+  return {
+    ...withoutPath,
+    ...(validModelPath ? { modelPath: validModelPath } : {}),
+    ...(validPreviewPath ? { previewPath: validPreviewPath } : {}),
+  }
 }
 
 async function findSource(query, input, groups, exact = false) {
@@ -194,19 +195,20 @@ async function findSource(query, input, groups, exact = false) {
         ...input, sourceTaskId: source.taskId, region: source.region, profile: source.profile,
       }))
       if (legacy?.modelPath) return { ...legacy, accountFingerprint: group.accountFingerprint }
+      const recovered = await readTaskRecoveryEntry(query, source)
+      if (recovered?.accountFingerprint === group.accountFingerprint && recovered.receipt?.modelPath) {
+        const checked = await checkLocalPath(query, recovered.receipt)
+        if (checked?.modelPath) return { ...checked, accountFingerprint: group.accountFingerprint }
+      }
     }
     return { ...source, accountFingerprint: group.accountFingerprint }
   }
   if (!input.sourceTaskId) return undefined
   const historical = await checkLocalPath(query, historyReceipt(query.session, input))
   const stored = await readTaskRecoveryEntry(query, { ...input, taskId: input.sourceTaskId })
-  const receipt = historical ? latestTaskReceipt(stored?.receipt, historical) : stored?.receipt
+  const storedReceipt = await checkLocalPath(query, stored?.receipt)
+  const receipt = historical ? latestTaskReceipt(storedReceipt, historical) : storedReceipt
   return receipt ? { ...receipt, ...(stored ? { accountFingerprint: stored.accountFingerprint } : {}) } : undefined
-}
-
-export async function confirmWorkspaceReceipt(query, receipt) {
-  const checked = await checkLocalPath(query, { ...receipt, status: 'success' })
-  return parseTaskReceipt(checked) && (checked.modelPath || checked.exportPath) ? checked : undefined
 }
 
 export async function findTextureSource(query, input, { exact = false } = {}) {
@@ -219,7 +221,7 @@ export async function recordTextureVersion(query, details, account) {
   const { sourceTaskId, taskId, region, profile, sourceSeq, quoteId, operation, rigModel, preset, inputTaskId } = details
   const selection = { sourceTaskId, region, profile, sourceSeq }
   validateTextureSelection(selection)
-  const exact = operation === 'rig' || operation === 'retarget' || operation === 'decimate' || operation === 'segment' || operation === 'convert'
+  const exact = operation === 'rig' || operation === 'retarget'
   const accountFingerprint = tripoAccountFingerprint(account?.marker, account?.base)
   if (!accountFingerprint || account.profile !== profile || !isTaskId(taskId) || taskId.toLowerCase() === sourceTaskId.toLowerCase()
     || (quoteId !== undefined && !isTaskId(quoteId)) || !validVersionOperation(details)
@@ -257,6 +259,26 @@ export async function recordTextureVersion(query, details, account) {
   })
 }
 
+export async function updateRecordedTextureVersion(query, receipt, account) {
+  const accountFingerprint = tripoAccountFingerprint(account?.marker, account?.base)
+  const parsed = parseTaskReceipt(receipt)
+  if (!accountFingerprint || !parsed) return
+  const path = ledgerPath(query)
+  if (!path) return
+  await editLedger(path, groups => {
+    for (const group of groups) {
+      if (group.accountFingerprint !== accountFingerprint) continue
+      let touched = false
+      const children = group.children.map(item => {
+        if (taskRecoveryKey(item.receipt) !== taskRecoveryKey(parsed)) return item
+        touched = true
+        return { ...item, receipt: latestTaskReceipt(item.receipt, publicReceipt(parsed), true) }
+      })
+      if (touched) group.children = children
+    }
+  }).catch(() => {})
+}
+
 export async function recoverTextureSubmission(query, quoteId) {
   if (!isTaskId(quoteId)) return undefined
   for (const group of await readLedger(ledgerPath(query))) {
@@ -288,10 +310,41 @@ async function identifyAccount(ctx, query, source) {
 
 async function refreshReceipt(ctx, query, exec, receipt, accountFingerprint) {
   const local = await checkLocalPath(query, receipt)
-  if ((local.modelPath || local.exportPath) || ['failed', 'cancelled', 'banned', 'expired'].includes(local.status)) return local
+  if (local.modelPath || ['failed', 'cancelled', 'banned', 'expired'].includes(local.status)) return local
+  const sessionJob = listSessionTripoJobs(query.session?.id).find(job => (
+    job.taskId && job.taskId.toLowerCase() === local.taskId.toLowerCase()
+  ))
+  if (sessionJob && sessionJob.stage === 'completed' && sessionJob.status === 'success' && sessionJob.modelPath) {
+    const completedCandidate = await checkLocalPath(query, {
+      ...local,
+      status: 'success',
+      progress: 100,
+      modelPath: sessionJob.modelPath,
+      ...(sessionJob.previewPath ? { previewPath: sessionJob.previewPath } : {}),
+    })
+    if (completedCandidate.modelPath) {
+      return publicReceipt({
+        ...completedCandidate,
+        ...(local.seq !== undefined ? { seq: local.seq } : {}),
+      })
+    }
+  }
+  if (sessionJob && ['starting', 'uploading', 'queued', 'running', 'downloading'].includes(sessionJob.stage)) {
+    const livePatch = parseTaskReceipt({
+      taskId: local.taskId,
+      region: local.region,
+      ...(local.profile ? { profile: local.profile } : {}),
+      status: sessionJob.status,
+      ...(typeof sessionJob.progress === 'number' ? { progress: sessionJob.progress } : {}),
+    })
+    return publicReceipt({
+      ...(livePatch ? latestTaskReceipt(local, livePatch, true) : local),
+      ...(local.seq !== undefined ? { seq: local.seq } : {}),
+    })
+  }
   const outcome = await inspectTask(ctx, { ...local, download: true }, exec, accountFingerprint)
   if (local.status === 'success' && outcome.status === 'unknown') return { ...local, errorCode: outcome.errorCode }
-  return publicReceipt({ ...outcome, operation: local.operation, prompt: local.prompt, ...(local.seq !== undefined ? { seq: local.seq } : {}) })
+  return publicReceipt({ ...outcome, ...(local.seq !== undefined ? { seq: local.seq } : {}) })
 }
 
 export async function readTextureVersions(ctx, exec, input, { refresh = false } = {}) {
@@ -321,21 +374,21 @@ export async function readTextureVersions(ctx, exec, input, { refresh = false } 
       const existing = selectGroup(current, { ...source, sourceTaskId: source.taskId })
       if (existing && existing.accountFingerprint !== accountFingerprint) throw new Error('The original Tripo account changed.')
       const children = existing?.children ?? []
-      updated = { source: original, accountFingerprint, children: children.map(item => (
-        version && taskRecoveryKey(item.receipt) === taskRecoveryKey(version) ? { ...item, receipt: version } : item
-      )) }
+      const mergedSource = existing?.source ? latestTaskReceipt(existing.source, original, true) : original
+      updated = {
+        source: mergedSource,
+        accountFingerprint,
+        children: children.map(item => (
+          version && taskRecoveryKey(item.receipt) === taskRecoveryKey(version)
+            ? { ...item, receipt: latestTaskReceipt(item.receipt, version, true) }
+            : item
+        )),
+      }
       setGroup(current, updated)
     })
     return publicVersions(query, updated.source, updated.children)
   })
   const groups = await readLedger(path)
   const group = selectGroup(groups, input)
-  const listed = await publicVersions(query, await findSource(query, input, groups), group?.children)
-  if (input.sourceTaskId) return listed
-  const models = []
-  for (const item of groups) {
-    const source = await checkLocalPath(query, publicReceipt(item.source))
-    if (parseTaskReceipt(source)) models.push(source)
-  }
-  return models.length ? { ...listed, models } : listed
+  return publicVersions(query, await findSource(query, input, groups), group?.children)
 }

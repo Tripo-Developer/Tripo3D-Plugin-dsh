@@ -11,14 +11,18 @@
 
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
+import { registerAccountRemote } from './account.js'
 import { registerBatchTool } from './batch.js'
 import { registerRemoteConnector } from './connector.js'
 import { registerCreatorConnection, registerCreatorPrompt } from './creator.js'
+import { disposeAllTripoJobs } from './jobs.js'
 import { registerPaidTools } from './paid.js'
+import { clearFullAccessSpend, registerTripoInspect, registerTripoPassthrough, registerTripoService } from './service.js'
+import { disposeHostSignIns, registerTripoShellEnv, registerTripoSignIn } from './shell-env.js'
 import { registerRetextureRemote } from './retexture.js'
 import { registerTaskRecovery, registerTaskRecoveryRemote } from './resume.js'
 import { registerTaskTool } from './task.js'
-import { registerAssetProjection, registerWorkspaceDemo } from './workspace.js'
+import { registerWorkspaceDemo } from './workspace.js'
 export { Config } from './creator.js'
 
 const PROVIDER_NAME = 'tripo-3d'
@@ -93,18 +97,35 @@ export const inject = ['skills']
 
 /** Register the bundled Tripo skill provider on `ctx.skills`. */
 export function apply(ctx, config) {
-  ctx.skills.registerProvider(() => provider)
+  const disposeSkills = ctx.skills.registerProvider(() => provider)
+  ctx.effect?.(() => () => {
+    if (typeof disposeSkills === 'function') disposeSkills()
+    disposeAllTripoJobs()
+    clearFullAccessSpend()
+    disposeHostSignIns()
+  })
+  ctx.inject(['shellEnv'], scope => registerTripoShellEnv(scope, config))
+  ctx.inject(['typert'], scope => registerAccountRemote(scope, config))
+  ctx.inject(['shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory'], registerTripoService)
+  ctx.inject(['cordisInspect'], registerTripoInspect)
+  // Default 3-tool passthrough surface (aligned with meshy-dsh):
+  // 1) `tripo` (CLI passthrough + native approval + ctx.jobs background streaming)
+  // 2) `tripo_sign_in` (Host-side browser device-code login outside the sandbox)
+  // 3) `tripo_task` (inspect/download GLB into the workspace & open Tripo 3D viewer)
+  ctx.inject(['tools', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory'], registerTripoPassthrough)
+  ctx.inject(['tools'], scope => registerTripoSignIn(scope, config))
   ctx.inject(['tools', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory'], registerTaskTool)
-  ctx.inject(['tools', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory'], registerBatchTool)
-  ctx.inject(['tools', 'shell', 'shellEnv', 'sandboxPolicy', 'userQuestions'], registerPaidTools)
-  ctx.inject(['typert', 'sessionController', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory', 'userQuestions'], scope => registerRetextureRemote(scope, config))
-  ctx.inject(['sessionProjections'], registerAssetProjection)
+  if (config?.legacyTools === true) {
+    ctx.inject(['tools', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory'], registerBatchTool)
+    ctx.inject(['tools', 'shell', 'shellEnv', 'sandboxPolicy', 'userQuestions'], registerPaidTools)
+    ctx.inject(['tools', 'shell', 'shellEnv', 'sandboxPolicy'], scope => registerCreatorConnection(scope, config))
+  }
+  ctx.inject(['typert', 'sessionController', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory', 'userQuestions'], registerRetextureRemote)
   ctx.inject(['agents', 'shell', 'shellEnv', 'sandboxPolicy', 'workingDirectory'], scope => {
     const recovery = registerTaskRecovery(scope)
     scope.inject(['typert', 'sessionController'], remote => registerTaskRecoveryRemote(remote, recovery))
   })
   ctx.inject(['systemPrompt'], scope => registerCreatorPrompt(scope, config))
-  ctx.inject(['tools', 'shell', 'shellEnv', 'sandboxPolicy'], scope => registerCreatorConnection(scope, config))
   if (config?.remoteConnectorRegion && config.remoteConnectorRegion !== 'off') {
     ctx.inject(['tools', 'mcpManager', 'mcpAccounts'], scope => registerRemoteConnector(scope, config.remoteConnectorRegion))
   }

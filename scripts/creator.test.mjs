@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Config, registerCreatorConnection, registerCreatorPrompt } from '../plugin/creator.js'
+import { normalizeMockTripoCommand } from './cli-command-helper.mjs'
 
 test('creation preferences are validated volatile settings and feed the preset prompt', () => {
   const standard = Config({ workspaceDemo: true })
@@ -11,6 +12,7 @@ test('creation preferences are validated volatile settings and feed the preset p
   assert.throws(() => Config({ exportFormat: 'invalid' }))
 
   const custom = Config({ defaultRegion: 'cn', exportFormat: 'FBX' })
+  assert.equal(Config({ exportFormat: 'STL' }).exportFormat.get(), 'STL')
   const variables = new Map()
   registerCreatorPrompt({
     effect: (register) => register(),
@@ -31,7 +33,7 @@ test('connection checks use the selected CLI profile and expose only region and 
     shell: {
       resolve: (spec) => spec,
       execute: async (spec) => {
-        calls.push(spec.command)
+        calls.push(normalizeMockTripoCommand(spec.command))
         return { result: async () => ({ exitCode: reply.exitCode, stdout: { text: JSON.stringify(reply.data) } }) }
       },
     },

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { registerBatchTool } from '../plugin/batch.js'
 import { registerPaidTools } from '../plugin/paid.js'
+import { normalizeMockTripoCommand } from './cli-command-helper.mjs'
 
 const ready = '2111a32d-4b39-45c2-b54a-591bca03d317'
 const missing = '2121a32d-4b39-45c2-b54a-591bca03d317'
@@ -24,7 +25,8 @@ function fixture({ abortOnLookup = false } = {}) {
     shellEnv: { collect: () => ({}) },
     shell: {
       resolve(spec) { return spec },
-      async execute({ command, signal }) {
+      async execute({ command: rawCommand, signal }) {
+        const command = normalizeMockTripoCommand(rawCommand)
         assert.equal(signal, controller.signal)
         calls.push(command)
         assert.match(command, /^tripo (?:whoami|task get) /)
@@ -88,7 +90,8 @@ async function generationFixture(t, { ask = async () => batchAnswer('Submit Trip
       userQuestions: { async ask(request) { calls.approvals.push(request.questions[0]); return await ask(request) } },
       shell: {
         resolve: spec => spec,
-        async execute({ command }) {
+        async execute({ command: rawCommand }) {
+          const command = normalizeMockTripoCommand(rawCommand)
           let data
           if (command.startsWith('tripo whoami ')) {
             data = identity

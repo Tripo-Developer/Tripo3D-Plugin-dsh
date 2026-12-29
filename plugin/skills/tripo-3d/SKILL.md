@@ -6,7 +6,8 @@ description: Generate a 3D model from a text prompt, a reference image, or a mes
 # Tripo 3D
 
 Generate engine-ready 3D assets with the `tripo` CLI. One command turns a prompt or
-an image into local files: a model, a `preview.png` render, and a `task.json` record.
+an image into local files: a model, a preview render (`preview` in the result JSON,
+such as `preview.webp` or `preview.png`), and a `task.json` record.
 
 Every model this skill delivers comes from Tripo. When a step cannot complete — no
 login, no answer about the region, no confirmation of the plan — stop at that step and
@@ -40,7 +41,13 @@ account id only when lookup succeeds.
 `TRIPO_ANALYTICS_ENABLED=0` turns analytics and account lookup off. These tags do
 not change the region, the confirmation rules or the stdout output.
 
-First run `tripo --version` and `npm view tripo-cli version`; continue only if
+In DSH the CLI ships with this plugin, so install nothing: the native `tripo`,
+`tripo_sign_in`, and `tripo_task` tools (plus `$DSH_TRIPO_CLI` in shell env with
+temporary `TRIPO_HOME` isolation — POSIX `ELECTRON_RUN_AS_NODE=1 "$DSH_TRIPO_NODE" "$DSH_TRIPO_CLI" <args>`,
+PowerShell `$env:ELECTRON_RUN_AS_NODE='1'; & $env:DSH_TRIPO_NODE $env:DSH_TRIPO_CLI <args>`) run the bundled entry
+for you, and a `workspace-write` sandbox would block both `npm install -g` and the
+`~/.tripo` write that raw `tripo login` needs. Outside DSH,
+first run `tripo --version` and `npm view tripo-cli version`; continue only if
 they match. If missing or older, stop and ask the user before installing. With
 their consent run `npm install -g tripo-cli@latest`, then recheck the version; do
 not silently use an older CLI. The version check alone does not establish whether
@@ -75,6 +82,18 @@ site? An account lives in exactly one region, and starting the device flow on th
 wrong console sends the user to a site where their account does not exist. No
 account yet? China-mainland users should pick `cn` (Alipay top-up), everyone else
 `ov` — signing up during the login flow is fine and new accounts get free credits.
+
+**Inside DSH:** never run `tripo login` in the sandboxed shell (`workspace-write`
+blocks writing `~/.tripo/config.json`). Instead, ask for the user's region (`cn`
+or `ov`) if unknown, then call the native **`tripo_sign_in`** tool with
+`{ region: "cn" }` or `{ region: "ov" }` (or direct them to **Plugin Settings ->
+Tripo account & credits**). `tripo_sign_in` starts the device authorization flow
+safely on the host, opens or returns the `verification_url` and `user_code`, and
+persists `~/.tripo/config.json` with `0600` permissions once authorized. Show the
+`verification_url` and `user_code` verbatim, then re-check with the `tripo` tool
+(`["whoami"]` or `["doctor"]`).
+
+**Outside DSH (standalone terminal):**
 
 ```bash
 tripo login --region cn --yes    # or: --region ov
@@ -194,7 +213,10 @@ a plan does not prove user consent.
 
 Credits are frozen the moment a task is submitted, so before running any command
 that generates or processes (`make`, `generate`, `redo`, `batch run`, `model|anim|mesh
-<step>` other than `rig-check`), show the user a plan and wait for a yes:
+<step>` other than `rig-check`), confirm the plan before spending:
+
+- **Inside DSH (`tripo` native tool):** when the user's request is clear, invoke the native `tripo` tool directly with the paid command and a short `title` — `tripo` automatically runs `whoami` and `--dry-run` in parallel and opens DSH's native confirmation card with the model, operation and credit estimate as the single confirmation step (or runs immediately with 100-credit milestone notices when the user enables Full access). Do not ask a redundant prose confirmation before calling `tripo` unless a dry-run warning conflicts with an explicit requirement or essential inputs are ambiguous.
+- **Outside DSH (standalone shell):** show the user a text plan and wait for a yes:
 
 - **input** — the prompt, image(s), file or task reference (`@last` → which task);
 - **model** — the CLI alias *and* the wire value it sends (`tripo-p2` → `P2-20260801`);
@@ -279,10 +301,15 @@ hides it); check that what ran matches what you showed, and say so if it differs
 
 ## Generate or resume in the DSH workspace
 
-Use this flow when the user requests the native Tripo workspace or a task card in
-DSH. The native tools support single and batch text-to-GLB generation, plus
-single-model rigging and standard retexturing. Use the regular workflow for
-images, other export formats, or paid processing chains.
+In DSH, prefer the default 3-tool native surface whenever available:
+
+1. **`tripo_sign_in`** — host-side browser device login (`{ region: "cn" | "ov", profile? }`) when `tripo` (`["whoami"]`) reports no credentials. Never ask for raw `tsk_` keys in chat and never run `tripo login` inside sandboxed bash.
+2. **`tripo`** — unified CLI passthrough (`{ args: [...], title?, estimatedCredits? }`, omitting leading `"tripo"`). Run read-only checks (`["whoami"]`, `["balance"]`, `["files", "upload", ...]`), direct studio previews (`["view", "<workspace-file.glb|fbx|obj|stl>"]`), and `--dry-run` preflights (`["make", "...", "--model", "tripo-p2", "-p", "pbr=false", "--dry-run"]`) at zero credits. Paid commands run a parallel preflight, ask for single native DSH confirmation (or execute immediately with cumulative 100-credit spend notices when the chat is set to Full access), and launch non-blockingly via `ctx.jobs` (`{ status: "started", jobId }`), streaming live percentage progress to the chat card and auto-opened right-sidebar `Tripo 3D` studio while immediately releasing the conversation turn (do not poll in a loop; wait for the automatic completion notice).
+3. **`tripo_task`** — read-only inspection and GLB download (`{ taskId, region, profile?, download: true }`), used to check or resume known tasks across restarts without re-billing.
+
+### Optional legacy quote & batch tools (`legacyTools: true`)
+
+Only when the host enables `config: { legacyTools: true }` on the `tripo-3d` bundle row are `tripo_estimate`, `tripo_submit`, `tripo_batch`, `tripo_batch_estimate`, and `tripo_batch_submit` registered in the tool catalog (check your active tool list before calling them; otherwise use `tripo` above):
 
 For 2-8 text prompts with the same region, account, model, and texture setting,
 call `tripo_batch_estimate` with the ordered `prompts`, `region`, and any
@@ -323,7 +350,7 @@ unknown outcome before proposing further paid work. Never replay the list.
 
 ## Running `tripo make`
 
-1. **Without `--no-wait`, `tripo make` is blocking.** It submits, polls, downloads, then exits. Wait for
+1. **Without `--no-wait`, standalone shell `tripo make` is blocking (inside DSH, the native `tripo` tool runs it non-blockingly via `ctx.jobs`).** In a standalone shell it submits, polls, downloads, then exits: wait for
    the process to finish. Do not re-implement polling, do not set a timeout shorter
    than the CLI's own (default 1800s), and do not treat a `task_id` appearing in the
    logs as completion. When the command outlives the shell tool's foreground timeout,
@@ -351,9 +378,10 @@ unknown outcome before proposing further paid work. Never replay the list.
    older task 404s, fall back to passing the local model file · `9` rate limit (retry
    with backoff).
 4. **Judge the result before moving on.** The result JSON gives `model_file` and
-   `preview`. Read `preview.png` to check the asset actually matches the request. If
-   it does not, show the user the preview and ask before re-rolling with `tripo redo`
-   (new seed) — never re-roll silently.
+   `preview` (the true-extension render file, e.g. `preview.webp` or `preview.png`).
+   Read the exact `preview` path from the result JSON to check the asset actually
+   matches the request. If it does not, show the user the preview and ask before
+   re-rolling with `tripo redo` (new seed) — never re-roll silently.
 5. **Never invent parameters.** Everything the API accepts is listed in
    [`references/capability.md`](references/capability.md); `tripo docs --topic
    commands/generate` and `tripo docs --topic commands/process` print the same tables
@@ -407,18 +435,19 @@ number is `credits_consumed` on the result):
 
 | operation | credits |
 | --- | --- |
+| text-/image-/multiview-to-model, H3.5 (`v3.5-20261108`) | 30 bare / 40 standard / 50 detailed / 60 extreme (`geometry_quality=detailed` +15, `generate_parts` +30) |
 | text-to-model, v3.1 | 10 bare / 20 textured |
 | image- or multiview-to-model, v3.1 | 20 bare / 30 textured |
 | text-to-model, P1 | 30 bare / 40 textured (P2: 100 / 110) |
 | image- or multiview-to-model, P1 | 40 bare / 50 textured (P2: 100 / 110) |
-| add-ons per generation | `texture_quality=detailed` +10, `extreme` +20, `geometry_quality=detailed` +20, `quad` +5 (v3.1; none on P2), `smart_low_poly` +10, `generate_parts` +20 |
+| add-ons per generation | `texture_quality=detailed` +10, `extreme` +20, `geometry_quality=detailed` +20 (+15 on H3.5), `quad` +5 (v3.1; none on P2; unsupported on H3.5), `smart_low_poly` +10 (v3.1), `generate_parts` +20 (+30 on H3.5) |
 | texture step | 10 standard / 20 detailed / 30 extreme |
 | convert | 5, or 10 with a complex-tier option (see the convert row in `references/capability.md`) |
-| decimate | 30 (v2.0) / 35, or 40 with quads (v3.0; `smart_uv` is free) / 10 (v1.0) |
+| decimate | 30 (v2.0) / 35, or 40 with quads (v3.0 smart retopology; `smart_uv` is free) / 10 (v1.0) |
 | uv | 20 (separate paid UV task, not the free retopology option) |
 | segment / complete | 40 / 50 (`quick_cap` 30) |
 | smartsegment | 85 image / 55 model |
-| rig-check / rig / retarget | free / 25 / 10 per clip |
+| rig-check / rig / retarget | free / 25 (requires input <= 100,000 faces and <= 150 MB; decimate dense H3.5/H3.1 meshes first) / 10 per clip |
 | text-to-image, image-to-image | 5–20 depending on model and size tier; GPT image `quality=high` and above cost more |
 | image-to-multiview / edit-multiview / image-to-splat | 10 / 5 per edited view / 30 |
 
@@ -436,7 +465,7 @@ lists every task (`task_id`, `type`, `credits_consumed`), generation first. A si
 task has no `credits_breakdown`; its `credits_consumed` is the billed amount.
 
 `model_file` and `preview` describe the **final** chain step. After a convert
-step the native GLB and `preview.png` live on the earlier generation task —
+step the native GLB and rendered preview live on the earlier generation task —
 fetch them free with `tripo task get <source_task_id> --download` instead of
 paying for another conversion.
 
@@ -447,26 +476,13 @@ a "download". Do not render the model file as a clickable link either: chat
 UIs generally cannot preview binary meshes, so the link just looks broken when
 clicked. Instead:
 
-- show `preview.png` — images render fine;
-- in the Tripo 3D Creator preset, hand the finished file to the user with the present tool so DSH shows it as a deliverable card;
+- show the rendered `preview` file returned in the result JSON (`preview.webp` / `preview.png`);
 - give the model's location as a plain path in backticks;
-- offer the next real action: reveal it in the file manager (`open -R <path>`
-  on macOS, `explorer /select,<path>` on Windows) or wire it into the project;
-- in DSH, when one paid Tripo step is the obvious next move, offer it as a card
-  instead of running it: end the answer with a fenced block whose language is
-  `action-card` and whose content is one JSON object
-  `{"action":"tripo_next_step","title":"…","brief":"…","details":{…}}`.
-  `details.operation` is `texture`, `rig`, `retarget`, `decimate`, `segment`,
-  `convert` or `generate`. Except for `generate`, also give the finished task's
-  `taskId`, `region` and `profile` (omit `profile` for the default account). Add
-  the step's own field: `prompt` for texture or generate, `bodyType` for rig
-  (`biped`, `quadruped`, …), `preset` for retarget (`preset:walk`, …), `faceLimit`
-  for decimate, `format` for convert (`fbx`, `obj`, `usdz`, …). Write the title and
-  a one- or two-sentence brief in the user's language: what the step changes and its
-  list price, without internal terms such as dry-run or field names. A click prices
-  the step again and asks the user to approve it before anything is paid. Offer at
-  most one card per answer, and never offer again a card the user declined or
-  dismissed.
+- inside DSH, point the user to the auto-opened right-sidebar **Tripo 3D** studio
+  (or open any existing workspace `.glb`, `.fbx`, `.obj`, or `.stl` mesh there via
+  `tripo` with `args: ["view", "<path>"]`) or wire it into the project; in a
+  standalone terminal outside DSH, reveal it in the file manager (`open -R <path>`
+  on macOS, `explorer /select,<path>` on Windows).
 
 ## Reference
 

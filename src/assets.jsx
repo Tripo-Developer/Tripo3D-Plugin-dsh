@@ -1,107 +1,164 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
-import { readWorkspaceModel, taskRecoveryKey } from '../plugin/workspace.js'
-import { startCreatorSession } from './creator.jsx'
-import { MenuSelect } from './select.jsx'
+import { readAssetHistory, taskRecoveryKey } from '../plugin/workspace.js'
+import { startCreatorSession, TripoLangSwitch, useTripoTranslate } from './creator.jsx'
 
 const panel = 'tripo-assets'
-const recentSessions = 6
-const stages = ['generate', 'texture', 'rig', 'retarget', 'decimate', 'segment', 'convert']
 
-function AssetThumb({ asset, readFile, statFile, t }) {
-  const [view, setView] = useState({ url: '', missing: false })
-  const { sessionId, previewPath } = asset
-  const file = asset.modelPath ?? asset.exportPath
-  useEffect(() => {
-    const controller = new AbortController()
-    let objectUrl = ''
-    setView({ url: '', missing: false })
-    const read = async signal => {
-      if (previewPath) {
-        const reply = await readWorkspaceModel((path, options, readSignal) => readFile(sessionId, path, options, readSignal), previewPath, signal)
-        if (reply?.ok || reply?.error?.code !== 'workspace-file/not-found') return reply
-      }
-      return await statFile(sessionId, file, signal)
+async function readAssets(events, getResume, sessionId, rowTime, beforeSeq, throughSeq, signal) {
+  const request = { address: { kind: 'session', sessionId }, maxMessages: 25 }
+  if (beforeSeq !== undefined) Object.assign(request, { beforeSeq, throughSeq })
+  const reply = await events(request, signal)
+  signal.throwIfAborted()
+  if (!reply.ok) throw new Error('Session history is unavailable.')
+  const { records, hasMore, cursor } = reply.value
+  const firstSeq = records[0]?.event?.seq
+  const merged = new Map()
+  for (const receipt of readAssetHistory(records)) {
+    merged.set(taskRecoveryKey(receipt), { ...receipt, sessionId })
+  }
+  const resume = beforeSeq === undefined && typeof getResume === 'function' ? getResume() : undefined
+  if (typeof resume === 'function') {
+    let recovered = await resume(sessionId, signal).catch(() => null)
+    signal.throwIfAborted()
+    if (recovered?.ok && recovered.value?.polling && (!Array.isArray(recovered.value.tasks) || recovered.value.tasks.length === 0)) {
+      await new Promise((resolveDelay, rejectDelay) => {
+        const onAbort = () => {
+          clearTimeout(timer)
+          rejectDelay(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+        }
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort)
+          resolveDelay()
+        }, 120)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+      recovered = await resume(sessionId, signal).catch(() => null)
+      signal.throwIfAborted()
     }
-    read(controller.signal).then(reply => {
-      if (controller.signal.aborted || !reply) return
-      if (!reply.ok) {
-        if (reply.error?.code === 'workspace-file/not-found') setView({ url: '', missing: true })
-        return
+    if (recovered?.ok && Array.isArray(recovered.value?.tasks)) {
+      for (const receipt of recovered.value.tasks) {
+        const key = taskRecoveryKey(receipt)
+        if (receipt?.status === 'success' && receipt.modelPath && !merged.has(key)) {
+          merged.set(key, { ...receipt, sessionId, time: Number.isFinite(rowTime) ? rowTime : 0 })
+        }
       }
-      const data = reply.value?.data instanceof Uint8Array ? reply.value.data : reply.value instanceof Uint8Array ? reply.value : null
-      if (!data) return
-      objectUrl = URL.createObjectURL(new Blob([data], { type: 'image/png' }))
-      setView({ url: objectUrl, missing: false })
-    }).catch(() => {})
-    return () => {
-      controller.abort()
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [sessionId, previewPath, file, readFile, statFile])
-  if (view.url) return <img src={view.url} alt="" />
-  return <span className="tripo-dsh-thumb" data-missing={view.missing ? '' : undefined}>{view.missing ? t('assetMissing') : '3D'}</span>
+  }
+  return {
+    assets: [...merged.values()],
+    beforeSeq: hasMore && firstSeq !== undefined && (beforeSeq === undefined || firstSeq < beforeSeq) ? firstSeq : undefined,
+    throughSeq: throughSeq ?? cursor,
+  }
 }
 
-function AssetPage({ catalog, refresh, readFile, statFile, openAsset, create, t }) {
+function AssetPage({ catalog, events, getResume, openAsset, create, t: dshT }) {
+  const { t, lang, setLang } = useTripoTranslate(dshT)
   const { ids, byId } = useSyncExternalStore(catalog.subscribe, catalog.getSnapshot)
   const sessions = ids.map(id => byId[id]).filter(row => row && !row.blank && row.origin !== 'subagent')
   const [selected, setSelected] = useState('')
-  const [openFailed, setOpenFailed] = useState(false)
-  const [loading, setLoading] = useState(false)
   const filter = sessions.some(row => row.id === selected) ? selected : ''
-  const rows = filter ? sessions.filter(row => row.id === filter) : sessions
-  // Conversations saved before the asset index existed have no cached row until DSH reads their log again.
-  const unindexed = (filter ? rows : sessions.slice(0, recentSessions)).filter(row => !row.projectionValues?.tripoAssets).map(row => row.id).join('\n')
+  const recentIds = sessions.slice(0, 6).map(row => row.id).join(',')
+  const [loaded, setLoaded] = useState({ filter: null, assets: [], failures: 0 })
+  const [more, setMore] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const [openFailed, setOpenFailed] = useState(false)
+  const [pageRequest, setPageRequest] = useState(null)
+
   useEffect(() => {
-    let active = true
-    setLoading(Boolean(unindexed))
-    if (unindexed) Promise.allSettled(unindexed.split('\n').map(id => refresh?.(id))).then(() => active && setLoading(false))
-    return () => { active = false }
-  }, [unindexed, refresh])
-  const listed = row => {
-    const value = row.projectionValues?.tripoAssets?.assets
-    return Array.isArray(value) ? value.filter(asset => asset?.modelPath || asset?.exportPath) : undefined
-  }
-  // A conversation without an index may still hold assets; only an index with none hides it from the picker.
-  const sources = sessions.filter(row => row.id === filter || listed(row)?.length !== 0)
-  const assets = rows.flatMap(row => (listed(row) ?? []).map(asset => ({ ...asset, sessionId: row.id })))
-    .sort((a, b) => (b.time ?? 0) - (a.time ?? 0))
+    const controller = new AbortController()
+    const signal = controller.signal
+    async function load() {
+      const targets = filter ? [filter] : recentIds.split(',').filter(Boolean)
+      const assets = []
+      let failures = 0
+      let page
+      for (const sessionId of targets) {
+        try {
+          const row = byId[sessionId]
+          const rowTime = row?.updatedAt ?? row?.createdAt ?? 0
+          page = await readAssets(events, getResume, sessionId, rowTime, undefined, undefined, signal)
+          assets.push(...page.assets)
+        } catch {
+          if (signal.aborted) return
+          failures += 1
+        }
+      }
+      if (!signal.aborted) setLoaded({ filter, assets, failures, page: filter ? page : undefined, revision })
+    }
+    void load()
+    return () => controller.abort()
+  }, [events, filter, recentIds, revision])
+
+  useEffect(() => {
+    if (!pageRequest || pageRequest.filter !== filter || pageRequest.revision !== revision) return
+    const controller = new AbortController()
+    const { beforeSeq, throughSeq } = pageRequest
+    async function next() {
+      try {
+        const row = byId[filter]
+        const rowTime = row?.updatedAt ?? row?.createdAt ?? 0
+        const page = await readAssets(events, getResume, filter, rowTime, beforeSeq, throughSeq, controller.signal)
+        setLoaded(previous => {
+          const existing = new Set(previous.assets.map(taskRecoveryKey))
+          return { ...previous, assets: [...previous.assets, ...page.assets.filter(asset => !existing.has(taskRecoveryKey(asset)))], page, pageFailed: false }
+        })
+      } catch {
+        if (!controller.signal.aborted) setLoaded(previous => ({ ...previous, pageFailed: true }))
+      } finally {
+        if (!controller.signal.aborted) {
+          setMore(false)
+          setPageRequest(null)
+        }
+      }
+    }
+    void next()
+    return () => controller.abort()
+  }, [events, filter, pageRequest, revision])
+
+  const ready = loaded.filter === filter && loaded.revision === revision
+  const assets = ready ? [...loaded.assets].sort((a, b) => b.time - a.time) : []
   const title = (row) => row.displayTitle || row.title || row.id
-  const prompt = asset => typeof asset.prompt === 'string' ? asset.prompt.trim() : ''
-  const stage = asset => stages.includes(asset.operation) ? t(`stage_${asset.operation}`) : ''
-  const name = asset => prompt(asset) || (stage(asset) ? `${stage(asset)} · ${asset.taskId.slice(0, 8)}` : t('assetUntitled', { id: asset.taskId.slice(0, 8) }))
-  const details = asset => [prompt(asset) && stage(asset), Number.isFinite(asset.time) && new Date(asset.time).toLocaleDateString(),
-    !filter && title(byId[asset.sessionId] ?? { id: asset.sessionId })].filter(Boolean).join(' · ')
   return <section className="tripo-dsh-panel tripo-dsh-assets" aria-label={t('assets')}>
-    <h2>{t('assets')}</h2>
-    <div className="tripo-dsh-controls" aria-label={t('creatorTemplates')}>
-      <Button variant="outline" size="sm" onClick={() => create(t)}>{t('creatorNew')}</Button>
-      <Button variant="outline" size="sm" onClick={() => create(t, 'character')}>{t('creatorCharacter')}</Button>
-      <Button variant="outline" size="sm" onClick={() => create(t, 'prop')}>{t('creatorProp')}</Button>
+    <div className="tripo-dsh-topbar">
+      <h2>{t('assets')}</h2>
+      <TripoLangSwitch lang={lang} setLang={setLang} label={t('uiLangSwitchLabel')} />
     </div>
-    <label className="tripo-dsh-source">{t('assetSource')}
-      <MenuSelect label={t('assetSource')} className="tripo-dsh-wide" value={filter} onChange={id => { setSelected(id); setOpenFailed(false) }}
-        options={[{ id: '', label: t('assetRecent') }, ...sources.length ? [{ type: 'separator', id: 'sessions' }] : [], ...sources.map(row => {
-          const count = listed(row)?.length
-          return { id: row.id, label: count ? `${title(row)} (${count})` : title(row) }
-        })]} />
-    </label>
-    {!assets.length && <p>{t(loading ? 'loading' : 'assetEmpty')}</p>}
+    <div className="tripo-dsh-controls" aria-label={t('creatorTemplates')}>
+      <button type="button" onClick={() => create(t)}>{t('creatorNew')}</button>
+      <button type="button" onClick={() => create(t, 'character')}>{t('creatorCharacter')}</button>
+      <button type="button" onClick={() => create(t, 'prop')}>{t('creatorProp')}</button>
+    </div>
+    <div className="tripo-dsh-controls tripo-dsh-animation">
+      <label>{t('assetSource')}
+        <select value={filter} onChange={event => { setSelected(event.target.value); setPageRequest(null); setMore(false); setOpenFailed(false) }}>
+          <option value="">{t('assetRecent')}</option>
+          {sessions.map(row => <option key={row.id} value={row.id}>{title(row)}</option>)}
+        </select>
+      </label>
+      <button type="button" onClick={() => { setPageRequest(null); setMore(false); setRevision(current => current + 1) }}>{t('assetRefresh')}</button>
+    </div>
+    {!ready && <p role="status">{t('loading')}</p>}
+    {ready && (loaded.failures > 0 || loaded.pageFailed) && <p role="status">{t('assetHistoryFailed')}</p>}
+    {ready && !assets.length && <p>{t('assetEmpty')}</p>}
     {openFailed && <p role="status">{t('assetOpenFailed')}</p>}
-    <ul className="tripo-dsh-asset-grid">
-      {assets.map(asset => <li key={`${asset.sessionId}/${taskRecoveryKey(asset)}`}>
-        <button type="button" title={asset.taskId} onClick={() => { setOpenFailed(false); openAsset(asset, () => setOpenFailed(true)) }}>
-          <AssetThumb asset={asset} readFile={readFile} statFile={statFile} t={t} />
-          <strong>{name(asset)}</strong>
-          <small>{details(asset)}</small>
-        </button>
+    <ul className="tripo-dsh-asset-list">
+      {assets.map(asset => <li key={`${asset.sessionId}/${taskRecoveryKey(asset)}`} className="tripo-dsh-result tripo-dsh-task">
+        <span><strong>{title(byId[asset.sessionId] ?? { id: asset.sessionId })}</strong><br />
+          <small>{asset.taskId} · {asset.region}{asset.profile && ` · ${asset.profile}`} · {(asset.modelPath?.split('.').pop() || 'glb').toUpperCase()}</small></span>
+        <button type="button" onClick={() => {
+          setOpenFailed(false)
+          openAsset(asset, () => setOpenFailed(true))
+        }}>{t('view')}</button>
       </li>)}
     </ul>
+    {ready && loaded.page?.beforeSeq !== undefined && <button type="button" disabled={more} onClick={() => {
+      setMore(true)
+      setPageRequest({ filter, revision, beforeSeq: loaded.page.beforeSeq, throughSeq: loaded.page.throughSeq })
+    }}>{t('assetOlder')}</button>}
   </section>
 }
 
-export function registerAssetLibrary(ctx, namespace, openWorkspace, readFile, statFile) {
+export function registerAssetLibrary(ctx, namespace, openWorkspace, getResume) {
   const mounted = ctx.sidebarRight.mounted
   let cancel = () => {}
   ctx.effect(() => () => cancel())
@@ -133,10 +190,10 @@ export function registerAssetLibrary(ctx, namespace, openWorkspace, readFile, st
   ctx.slots.inject('main', () => ctx.slots.register({
     name: 'main', key: panel, locale: namespace, inject: () => ({
       catalog: ctx.sessions.list,
-      refresh: sessionId => ctx.sessions.refreshProjections?.(sessionId),
-      readFile: readFile ?? ((sessionId, path, options, signal) => ctx.remote.workspaceFiles.readBytes(sessionId, path, options, signal)),
-      statFile: statFile ?? ((sessionId, path, signal) => ctx.remote.workspaceFiles.stat(sessionId, path, signal)),
-      openAsset, create: (t, template) => startCreatorSession(ctx.uiWorkspace, t, template),
+      events: (request, signal) => ctx.remote.session.events(request, signal),
+      getResume,
+      openAsset,
+      create: (t, template) => startCreatorSession(ctx.uiWorkspace, t, template),
     }),
   }, AssetPage))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({

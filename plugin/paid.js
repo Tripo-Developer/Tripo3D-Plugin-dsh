@@ -1,46 +1,40 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { batchLedger, maxTasks } from './batch.js'
+import { startSubmittedTaskJob } from './jobs.js'
 import { recordSubmittedTask } from './resume.js'
-import { createTripoQuery, resolveTripoProfile, runTripo, tripoAccountFingerprint } from './task.js'
 import {
-  batchSubmitToolName, convertFormats, estimateToolName, generationModels, isImagePath, isRetargetPreset, isRetargetRigModel, isTaskId, isTaskProfile,
-  retargetPresets, rigBodyTypes, rigModelForBody, rigSpecs, submitToolName, taskRegions, textureQualities,
+  consumeFullAccessMilestone,
+  isExplicitFullAccessPreset,
+  settleFullAccessSpendRun,
+  startFullAccessSpendRun,
+} from './service.js'
+import { createTripoQuery, discoverCliDefaultModel, resolveTripoProfile, runTripo, tripoAccountFingerprint } from './task.js'
+import {
+  batchSubmitToolName, estimateToolName, isRetargetPreset, isRetargetRigModel, isTaskId, isTaskProfile,
+  retargetPresets, rigBodyTypes, rigModelForBody, submitToolName, taskRegions,
 } from './workspace.js'
 
 const quoteLifetime = 10 * 60_000
-const operations = ['generate', 'rig', 'texture', 'decimate', 'segment', 'convert']
+const operations = ['generate', 'rig', 'texture']
+const modelIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const endpoints = {
   generate: '/v3/generation/text-to-model',
   rig: '/v3/animations/rig',
   texture: '/v3/models/texture',
   retarget: '/v3/animations/retarget',
-  decimate: '/v3/mesh/decimate',
-  segment: '/v3/mesh/segment',
-  convert: '/v3/models/convert',
 }
-const viewOrder = ['front', 'left', 'back', 'right']
 // The public Tripo API list prices in both regions, for these exact processing options.
-const processingCredits = { rig: 25, retarget: 10, segment: 40, decimate: 30, convert: 5 }
-const textureCredits = { standard: 10, detailed: 20, extreme: 30 }
+const processingCredits = { rig: 25, texture: 10, retarget: 10 }
 const cliFlags = ['--yes', '--quiet', '--no-open']
 const approve = 'Submit Tripo task'
 const approveBatch = 'Submit Tripo batch'
 const cancel = 'Cancel'
 const { approval } = JSON.parse(readFileSync(new URL('./locale/zh.json', import.meta.url), 'utf8'))
 
-function imagePaths(input) {
-  if (input.images === undefined) return undefined
-  if (!Array.isArray(input.images) || input.images.length < 1 || input.images.length > 4 || !input.images.every(isImagePath)) {
-    throw new Error('Image generation needs 1 to 4 image paths. The first image is the front view.')
-  }
-  return input.images
-}
-
 function plannedOperation(input) {
   const { operation, region, profile, taskId, bodyType, preset } = input
   const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : undefined
-  const images = imagePaths(input)
   if ((!operations.includes(operation) && operation !== 'retarget') || !taskRegions.includes(region)
     || (profile !== undefined && !isTaskProfile(profile))
     || (operation !== 'retarget' && preset !== undefined)
@@ -48,19 +42,17 @@ function plannedOperation(input) {
     throw new Error('Choose a Tripo operation and region, and use a prompt of at most 1000 characters.')
   }
   if (operation === 'generate') {
-    const model = input.model ?? 'tripo-p2'
-    if ((!prompt && !images) || (prompt && images) || taskId !== undefined || bodyType !== undefined || !generationModels.includes(model)
+    const model = input.model ?? discoverCliDefaultModel('3d-generation')
+    if (!prompt || taskId !== undefined || bodyType !== undefined
+      || (model !== undefined && (typeof model !== 'string' || !modelIdPattern.test(model)))
       || (input.texture !== undefined && typeof input.texture !== 'boolean')) {
-      throw new Error('Text generation needs a prompt, tripo-v3.1, tripo-v3.5 or tripo-p2, and an optional texture choice. Image generation uses 1 to 4 paths instead of a prompt.')
+      throw new Error('Text generation needs a prompt, an optional model id the Tripo CLI accepts, and an optional texture choice.')
     }
     const texture = input.texture ?? true
-    const args = ['make', '--model', model, '-p', `texture=${texture}`, '-p', 'pbr=false', '--no-wait', ...cliFlags]
-    const positionals = images ?? [prompt]
-    const endpoint = !images ? endpoints.generate : images.length === 1 ? '/v3/generation/image-to-model' : '/v3/generation/multiview-to-model'
-    return { operation, region, profile, ...(prompt ? { prompt } : {}), texture, ...(images ? { images } : {}), endpoint,
-      prepare: [...args, '--dry-run', '--', ...positionals], submit: [...args, '--', ...positionals] }
+    const args = ['make', ...(model ? ['--model', model] : []), '-p', `texture=${texture}`, '-p', 'pbr=false', '--no-wait', ...cliFlags]
+    return { operation, region, profile, prompt, texture, prepare: [...args, '--dry-run', '--', prompt], submit: [...args, '--', prompt] }
   }
-  if (!isTaskId(taskId) || input.model !== undefined || input.texture !== undefined || images) {
+  if (!isTaskId(taskId) || input.model !== undefined || input.texture !== undefined) {
     throw new Error('Processing needs the exact source task UUID and its original region and profile.')
   }
   if (operation === 'retarget') {
@@ -72,45 +64,19 @@ function plannedOperation(input) {
     }
   }
   if (operation === 'rig') {
-    const spec = input.spec
-    if (!rigBodyTypes.includes(bodyType) || prompt !== undefined || (spec !== undefined && (bodyType !== 'biped' || !rigSpecs.includes(spec)))) {
-      throw new Error('Choose a supported rig body type. Skeleton specs are only available for biped rigs.')
-    }
+    if (!rigBodyTypes.includes(bodyType) || prompt !== undefined) throw new Error('Choose a supported rig body type.')
     const model = rigModelForBody(bodyType)
-    const rig = `rig:model=${model},rig_type=${bodyType}${spec ? `,spec=${spec}` : ''},out_format=glb`
-    return { operation, region, profile, taskId, bodyType, ...(spec ? { spec } : {}),
+    const rig = `rig:model=${model},rig_type=${bodyType},out_format=glb`
+    return { operation, region, profile, taskId, bodyType,
       prepare: ['make', '--then', rig, '--dry-run', ...cliFlags, '--', taskId],
-      submit: ['anim', 'rig', '--model', model, '--rig-type', bodyType, ...(spec ? ['--spec', spec] : []), '--out-format', 'glb', '--no-wait', ...cliFlags, '--', taskId],
+      submit: ['anim', 'rig', '--model', model, '--rig-type', bodyType, '--out-format', 'glb', '--no-wait', ...cliFlags, '--', taskId],
     }
   }
-  if (operation === 'decimate' || operation === 'segment' || operation === 'convert') {
-    if (prompt !== undefined || bodyType !== undefined) throw new Error('Choose the source model and the processing option.')
-    if (operation === 'decimate') {
-      const faceLimit = input.faceLimit
-      if (!Number.isSafeInteger(faceLimit) || faceLimit < 500 || faceLimit > 20000) throw new Error('Decimate needs a face limit from 500 to 20000.')
-      return { operation, region, profile, taskId, faceLimit, fallbackModel: 'v2.0',
-        prepare: ['make', '--then', `decimate:face_limit=${faceLimit}`, '--dry-run', ...cliFlags, '--', taskId],
-        submit: ['mesh', 'decimate', '--face-limit', String(faceLimit), '--no-wait', ...cliFlags, '--', taskId] }
-    }
-    if (operation === 'segment') {
-      return { operation, region, profile, taskId, fallbackModel: 'segment',
-        prepare: ['make', '--then', 'segment', '--dry-run', ...cliFlags, '--', taskId],
-        submit: ['mesh', 'segment', '--no-wait', ...cliFlags, '--', taskId] }
-    }
-    const format = input.format
-    if (!convertFormats.includes(format)) throw new Error('Choose a convert format: GLTF, USDZ, FBX, OBJ, STL or 3MF.')
-    return { operation, region, profile, taskId, format, fallbackModel: format,
-      prepare: ['make', '--then', `convert:format=${format}`, '--dry-run', ...cliFlags, '--', taskId],
-      submit: ['model', 'convert', '--format', format, '--no-wait', ...cliFlags, '--', taskId] }
-  }
-  if (bodyType !== undefined || input.spec !== undefined || input.faceLimit !== undefined || input.format !== undefined) {
-    throw new Error('Texture does not take a rig body type.')
-  }
-  const quality = input.quality ?? 'standard'
-  if (!textureQualities.includes(quality)) throw new Error('Choose a texture quality of standard, detailed or extreme.')
-  const args = ['model', 'texture', '--model', 'v3.5', '--texture-quality', quality, '-p', 'pbr=false', '--no-wait', ...cliFlags]
+  if (bodyType !== undefined) throw new Error('Texture does not take a rig body type.')
+  const textureModel = discoverCliDefaultModel('texture') ?? 'auto'
+  const args = ['model', 'texture', '--model', textureModel, '--texture-quality', 'standard', '-p', 'pbr=false', '--no-wait', ...cliFlags]
   if (prompt !== undefined) args.push('-p', `texture_prompt=${JSON.stringify({ text: prompt })}`)
-  return { operation, region, profile, taskId, quality, ...(prompt ? { prompt } : {}), prepare: [...args, '--dry-run', '--', taskId], submit: [...args, '--', taskId] }
+  return { operation, region, profile, taskId, ...(prompt ? { prompt } : {}), prepare: [...args, '--dry-run', '--', taskId], submit: [...args, '--', taskId] }
 }
 
 async function tripoAccount(ctx, query, region, profile) {
@@ -127,39 +93,24 @@ function oneStep(plan, result) {
   const steps = result?.steps
   const step = Array.isArray(steps) && steps.length === 1 ? steps[0] : null
   const payload = step?.payload
-  const chain = ['rig', 'retarget', 'decimate', 'segment', 'convert'].includes(plan.operation)
   const expectedWarnings = (result?.warnings ?? []).every(warning => (
-    (chain && warning.startsWith('chain legality unverified: upstream task type unknown '))
+    (['rig', 'retarget'].includes(plan.operation) && warning.startsWith('chain legality unverified: upstream task type unknown '))
     || (plan.operation === 'texture' && warning === 'remote input availability, upstream task state and server-side acceptance are not checked by this offline plan')
   ))
   const exact = jobPayloadMatches(plan, payload)
-  if (!result?.valid || step?.endpoint !== (plan.endpoint ?? endpoints[plan.operation]) || result.errors?.length || !expectedWarnings || !exact) {
+  if (!result?.valid || step?.endpoint !== endpoints[plan.operation] || result.errors?.length || !expectedWarnings || !exact) {
     throw new Error('Tripo CLI did not validate the exact single operation. Review the request before estimating again.')
   }
   return step
 }
 
-function sameTask(payload, taskId) {
-  return payload?.input === '<upstream>' || payload?.input === taskId
-}
-
 function jobPayloadMatches(plan, payload) {
   if (plan.operation === 'retarget') return payload?.animation === plan.preset && payload.animations === undefined
-    && payload.out_format === 'glb' && payload.export_with_geometry === true && sameTask(payload, plan.taskId)
-  if (plan.operation === 'decimate') return sameTask(payload, plan.taskId) && payload.face_limit === plan.faceLimit
-  if (plan.operation === 'segment') return sameTask(payload, plan.taskId) && payload.face_limit === undefined
-  if (plan.operation === 'convert') return sameTask(payload, plan.taskId) && payload.format === plan.format
-  if (plan.operation === 'generate' && plan.images) {
-    const tagged = plan.images.map(path => `<upload:${path}>`)
-    if (payload?.texture !== plan.texture || payload.pbr !== false || payload.prompt !== undefined) return false
-    if (plan.images.length === 1) return payload.input === tagged[0]
-    const values = Array.isArray(payload?.inputs) ? payload.inputs.flatMap(item => Object.values(item)) : []
-    return values.length === tagged.length && tagged.every(item => values.includes(item)) && payload.inputs.some(item => typeof item[viewOrder[0]] === 'string')
-  }
+    && payload.out_format === 'glb' && payload.export_with_geometry === true && (payload.input === '<upstream>' || payload.input === plan.taskId)
   if (!payload || typeof payload.model !== 'string' || !payload.model) return false
   if (plan.operation === 'generate') return payload.prompt === plan.prompt && payload.texture === plan.texture && payload.pbr === false
-  if (plan.operation === 'rig') return payload.rig_type === plan.bodyType && payload.out_format === 'glb' && payload.spec === plan.spec
-  return payload.input === plan.taskId && payload.texture_quality === plan.quality && payload.pbr === false
+  if (plan.operation === 'rig') return payload.rig_type === plan.bodyType && payload.out_format === 'glb'
+  return payload.input === plan.taskId && payload.texture_quality === 'standard' && payload.pbr === false
     && payload.texture_prompt?.text === plan.prompt
 }
 
@@ -167,8 +118,7 @@ function jobPayloadMatches(plan, payload) {
 const plain = (text) => text.replace(/[\r\n\s]+/g, ' ').replace(/[\\`*_{}\[\]()<>#+.!|~]/g, '\\$&')
 
 function approvalDetail(quote) {
-  const label = { generate: quote.images ? 'Image to GLB' : 'Text to GLB', rig: 'Rig existing model (GLB)', texture: 'Retexture existing model', retarget: 'Apply animation preset (GLB)',
-    decimate: 'Decimate existing model', segment: 'Segment existing model', convert: 'Convert existing model' }[quote.operation]
+  const label = { generate: 'Text to GLB', rig: 'Rig existing model (GLB)', texture: 'Retexture existing model', retarget: 'Apply animation preset (GLB)' }[quote.operation]
   const modelLabel = quote.operation === 'retarget' ? approval.sourceRigModel ?? 'Source rig model' : approval.model
   const details = [
     `**${approval.operation}:** ${label}`,
@@ -180,11 +130,6 @@ function approvalDetail(quote) {
   if (quote.bodyType) details.push(`**${approval.bodyType}:** ${quote.bodyType}`)
   if (quote.preset) details.push(`**${approval.preset ?? 'Animation preset'}:** ${plain(quote.preset)}`)
   if (quote.operation === 'generate') details.push(`**${approval.texture}:** ${quote.texture ? 'on' : 'off'}`)
-  if (quote.images) details.push(`**Images:** ${quote.images.length}`)
-  if (quote.quality) details.push(`**Texture quality:** ${quote.quality}`)
-  if (quote.spec) details.push(`**Skeleton:** ${quote.spec}`)
-  if (quote.faceLimit) details.push(`**Face limit:** ${quote.faceLimit}`)
-  if (quote.format) details.push(`**Format:** ${quote.format}`)
   if (quote.prompt) details.push(`**${approval.prompt}:** ${plain(quote.prompt)}`)
   return details.join('\n\n')
 }
@@ -194,7 +139,8 @@ const render = (_args, value) => [{ type: 'text', text: JSON.stringify(value) }]
 const string = { type: 'string' }
 const operationSchema = { type: 'string', enum: operations }
 const regionSchema = { type: 'string', enum: taskRegions }
-const generationSchema = { type: 'string', enum: generationModels }
+const generationSchema = { type: 'string',
+  description: 'Generation model id. Omit to use the installed Tripo CLI default, or call `tripo` with ["models"] to discover supported ids at runtime.' }
 const creditsSchema = { type: 'number' }
 const textureSchema = { type: 'boolean' }
 
@@ -208,11 +154,11 @@ async function estimateOperation(ctx, query, plan, account) {
   const checked = await runTripo(ctx, query, plan.prepare, account.profile, true)
   if (checked.result.exitCode !== 0) throw new Error('The Tripo CLI could not validate this request.')
   const { payload: { model } } = oneStep(plan, checked.data)
-  const estimatedCredits = plan.operation === 'generate' ? checked.data.generation_credits_estimate : plan.operation === 'texture' ? textureCredits[plan.quality] : processingCredits[plan.operation]
+  const estimatedCredits = plan.operation === 'generate' ? checked.data.generation_credits_estimate : processingCredits[plan.operation]
   if (!Number.isSafeInteger(estimatedCredits) || estimatedCredits <= 0) {
     throw new Error('A Tripo list-price estimate is unavailable for these options. No task was created.')
   }
-  return { model: model || plan.fallbackModel, estimatedCredits }
+  return { model, estimatedCredits }
 }
 
 async function requestApproval(ctx, exec, id, question, detail, label) {
@@ -278,7 +224,7 @@ export async function preparePaidQuote(ctx, args, exec, source) {
   }
   const { model, estimatedCredits } = await estimateOperation(ctx, query, plan, account)
   exec.signal.throwIfAborted()
-  const { prepare, submit, profile, endpoint, fallbackModel, ...publicPlan } = plan
+  const { prepare, submit, profile, ...publicPlan } = plan
   if (source && (plan.operation === 'texture' || plan.operation === 'rig')) submit[submit.indexOf('--model') + 1] = model
   const quote = { ...publicPlan, ...(account.profile ? { profile: account.profile } : {}), quoteId: randomUUID(),
     model: sourceRigModel ?? model, estimatedCredits, pricing: plan.operation === 'generate' ? 'CLI list price' : 'Tripo API list price', expiresAt: Date.now() + quoteLifetime }
@@ -289,7 +235,8 @@ export async function approvePaidQuote(ctx, pending, exec, questionId = 'tripo-s
   const { quote } = pending
   try {
     exec.signal.throwIfAborted()
-    if (!await requestApproval(ctx, exec, questionId, approval.question, approvalDetail(quote), approve)) {
+    const fullAccess = isExplicitFullAccessPreset(ctx, exec)
+    if (!fullAccess && !await requestApproval(ctx, exec, questionId, approval.question, approvalDetail(quote), approve)) {
       return status('cancelled', 'The user did not approve this Tripo task.')
     }
     exec.signal.throwIfAborted()
@@ -301,7 +248,7 @@ export async function approvePaidQuote(ctx, pending, exec, questionId = 'tripo-s
       return status('unavailable', 'The Tripo account changed or has insufficient credits. Confirm the account and estimate again.')
     }
     exec.signal.throwIfAborted()
-    return { status: 'approved', query, account }
+    return { status: 'approved', query, account, ...(fullAccess ? { fullAccess: true } : {}) }
   } catch {
     return exec.signal.aborted
       ? status('cancelled', 'The approval was cancelled.')
@@ -318,23 +265,21 @@ export async function dispatchPaidQuote(ctx, pending, { query }) {
 
 export function registerPaidTools(ctx) {
   const quotes = new Map()
+  ctx.effect?.(() => () => quotes.clear())
 
   ctx.tools.register({
     name: estimateToolName,
-    description: 'Estimate one Tripo text or image generation, rig, retexture, decimate, segment, or format conversion. Returns a session-bound quoteId without creating a paid task. Image generation takes 1 to 4 image paths instead of a prompt. Use an exact source task UUID and original region/profile for follow-up operations.',
+    description: 'Estimate one Tripo text-to-GLB generation, rig, or standard retexture. Returns a session-bound quoteId without creating a paid task. Use an exact source task UUID and original region/profile for follow-up operations. Rig requires the intended bodyType.',
     parameters: {
       type: 'object', additionalProperties: false, required: ['operation', 'region'],
       properties: { operation: operationSchema, region: regionSchema, profile: string, taskId: string, prompt: string,
-        model: generationSchema, texture: textureSchema, bodyType: { type: 'string', enum: rigBodyTypes },
-        images: { type: 'array', items: string }, quality: { type: 'string', enum: [...textureQualities] },
-        spec: { type: 'string', enum: [...rigSpecs] }, faceLimit: { type: 'number' }, format: { type: 'string', enum: [...convertFormats] } },
+        model: generationSchema, texture: textureSchema, bodyType: { type: 'string', enum: rigBodyTypes } },
     },
     output: {
       schema: { type: 'object', additionalProperties: false,
         required: ['quoteId', 'operation', 'region', 'model', 'estimatedCredits', 'pricing', 'expiresAt'],
         properties: { quoteId: string, operation: operationSchema, region: regionSchema, profile: string, taskId: string,
-          prompt: string, texture: { type: 'boolean' }, bodyType: string, model: string, quality: string, spec: string,
-          faceLimit: { type: 'number' }, format: string, images: { type: 'array', items: string },
+          prompt: string, texture: { type: 'boolean' }, bodyType: string, model: string,
           estimatedCredits: { type: 'number' }, pricing: string, expiresAt: { type: 'number' } },
       }, render,
     },
@@ -352,7 +297,10 @@ export function registerPaidTools(ctx) {
     parameters: { type: 'object', additionalProperties: false, required: ['quoteId'], properties: { quoteId: string } },
     output: {
       schema: { type: 'object', additionalProperties: false, required: ['status'],
-        properties: { status: string, taskId: string, region: regionSchema, profile: string, error: string },
+        properties: {
+          status: string, taskId: string, region: regionSchema, profile: string, jobId: string, error: string,
+          fullAccess: { type: 'boolean' }, fullAccessSpent: { type: 'number' },
+        },
       }, render,
     },
     async execute({ quoteId }, exec) {
@@ -368,8 +316,31 @@ export function registerPaidTools(ctx) {
 
       const approval = await approvePaidQuote(ctx, pending, exec)
       if (approval.status !== 'approved') return approval
+      const spendRun = approval.fullAccess ? startFullAccessSpendRun(pending.sessionId, pending.quote.estimatedCredits) : null
       const receipt = await dispatchPaidQuote(ctx, pending, approval)
-      if (receipt.status === 'queued') await recordSubmittedTask(approval.query, receipt, approval.account)
+      if (receipt.status === 'queued') {
+        let fullAccessSpent
+        if (spendRun) {
+          settleFullAccessSpendRun(pending.sessionId, spendRun, pending.quote.estimatedCredits)
+          fullAccessSpent = consumeFullAccessMilestone(pending.sessionId)
+        }
+        await recordSubmittedTask(approval.query, receipt, approval.account)
+        const jobId = await startSubmittedTaskJob(ctx, approval.query, receipt, exec, {
+          title: `${pending.quote.operation} ${receipt.taskId.slice(0, 8)}`,
+          fullAccess: Boolean(approval.fullAccess),
+          fullAccessSpent,
+          onStateChange: async (state) => {
+            await recordSubmittedTask(approval.query, state, approval.account)
+          },
+        })
+        const spendMeta = {
+          ...(approval.fullAccess ? { fullAccess: true } : {}),
+          ...(typeof fullAccessSpent === 'number' ? { fullAccessSpent } : {}),
+        }
+        if (jobId) return { ...receipt, jobId, ...spendMeta }
+        return { ...receipt, ...spendMeta }
+      }
+      if (spendRun) settleFullAccessSpendRun(pending.sessionId, spendRun, 0)
       return receipt
     },
   })
@@ -434,6 +405,7 @@ async function dispatchBatch(ctx, query, pending, receipt, ledger) {
 
 function registerBatchGenerationTools(ctx) {
   const batches = new Map()
+  ctx.effect?.(() => () => batches.clear())
   const batchIdSchema = { batchId: string }
   const accountSchema = { region: regionSchema, profile: string }
   const costSchema = { estimatedCredits: creditsSchema }
@@ -463,7 +435,9 @@ function registerBatchGenerationTools(ctx) {
       for (const plan of plans) {
         const estimate = await estimateOperation(ctx, query, plan, account)
         // Lock the dated model shown in the approval even if a CLI alias changes afterwards.
-        plan.submit[plan.submit.indexOf('--model') + 1] = estimate.model
+        const modelFlagIdx = plan.submit.indexOf('--model')
+        if (modelFlagIdx >= 0) plan.submit[modelFlagIdx + 1] = estimate.model
+        else plan.submit.splice(1, 0, '--model', estimate.model)
         items.push({ prompt: plan.prompt, texture: plan.texture, ...estimate })
       }
       const estimatedCredits = items.reduce((sum, item) => sum + item.estimatedCredits, 0)
@@ -483,6 +457,7 @@ function registerBatchGenerationTools(ctx) {
     output: {
       schema: { type: 'object', additionalProperties: false, required: ['batchId', 'status'], properties: {
         ...batchIdSchema, ...accountSchema, status: string, error: string,
+        fullAccess: { type: 'boolean' }, fullAccessSpent: { type: 'number' },
         tasks: { type: 'array', items: { type: 'object', additionalProperties: false,
           required: ['index', 'status', 'region'], properties: {
             ...accountSchema, index: { type: 'number' }, status: string, error: string, taskId: string,
@@ -516,9 +491,10 @@ function registerBatchGenerationTools(ctx) {
         })) }
         await ledger.write(receipt)
         let terminal
+        const fullAccess = isExplicitFullAccessPreset(ctx, exec)
         try {
           exec.signal.throwIfAborted()
-          if (!await requestApproval(ctx, exec, 'tripo-batch-submit', approval.batchQuestion, batchApprovalDetail(quote), approveBatch)) {
+          if (!fullAccess && !await requestApproval(ctx, exec, 'tripo-batch-submit', approval.batchQuestion, batchApprovalDetail(quote), approveBatch)) {
             terminal = status('cancelled', 'The user did not approve this Tripo batch.')
           } else if (quote.expiresAt <= Date.now()) {
             terminal = status('expired', 'This batch quote expired before submission.')
@@ -528,7 +504,19 @@ function registerBatchGenerationTools(ctx) {
             : status('unavailable', 'The native approval could not finish.')
         }
         if (!terminal) {
+          const spendRun = fullAccess ? startFullAccessSpendRun(session.id, quote.estimatedCredits) : null
           terminal = await dispatchBatch(ctx, createTripoQuery(ctx, exec), pending, receipt, ledger)
+          if (spendRun) {
+            const billed = receipt.tasks.reduce((sum, task, idx) => (
+              task.status === 'queued' ? sum + (quote.items[idx]?.estimatedCredits ?? 0) : sum
+            ), 0)
+            settleFullAccessSpendRun(session.id, spendRun, billed)
+            if (billed > 0) {
+              receipt.fullAccess = true
+              const fullAccessSpent = consumeFullAccessMilestone(session.id)
+              if (typeof fullAccessSpent === 'number') receipt.fullAccessSpent = fullAccessSpent
+            }
+          }
         }
         Object.assign(receipt, terminal)
         await ledger.write(receipt)

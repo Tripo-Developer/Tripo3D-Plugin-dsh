@@ -7,6 +7,7 @@ import { recordSubmittedTask } from '../plugin/resume.js'
 import { createTripoQuery } from '../plugin/task.js'
 import { findTextureSource, readTextureVersions, recordTextureVersion, recoverTextureSubmission } from '../plugin/versions.js'
 import { rigBodyTypes, textureEndpoints } from '../plugin/workspace.js'
+import { normalizeMockTripoCommand } from './cli-command-helper.mjs'
 
 const sourceTaskId = '2121a32d-4b39-45c2-b54a-591bca03d317'
 const childTaskId = '08ffa228-6636-4c15-ada2-1b814a150bf5'
@@ -44,7 +45,8 @@ async function harness(t) {
     shellEnv: { collect: () => ({ DSH_HOME: home }) },
     sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: workspace }) },
     workingDirectory: { get: () => workspace },
-    shell: { resolve: options => options, execute: async ({ command }) => {
+    shell: { resolve: options => options, execute: async ({ command: rawCommand }) => {
+      const command = normalizeMockTripoCommand(rawCommand)
       calls.push(command)
       assert.match(command, /^tripo (whoami|task get) /)
       assert.match(command, /--profile studio$/)
@@ -89,7 +91,7 @@ test('recognizes older owned GLB tool receipts and recovers the same source from
   const restarted = newExec('owned-session', [])
   const expected = { source: { ...original, modelPath: path, seq },
     versions: [{ taskId: childTaskId, ...selection, status: 'queued' }] }
-  assert.deepEqual(await readTextureVersions(ctx, restarted, {}), { ...expected, models: [expected.source] })
+  assert.deepEqual(await readTextureVersions(ctx, restarted, {}), expected)
   assert.deepEqual(await readTextureVersions(ctx, restarted, { ...selection, sourceTaskId: childTaskId }), expected)
   for (const input of [{ ...selection, region: 'ov' }, { ...selection, profile: 'another' }]) {
     assert.deepEqual(await readTextureVersions(ctx, restarted, input), { versions: [] })
@@ -130,10 +132,7 @@ test('registers parallel children without losing versions and restores both down
     assert.equal(await readFile(join(workspace, receipt.modelPath), 'utf8'), `different model bytes ${receipt.taskId}`)
   }
   assert.notEqual(withSource.source.modelPath, child.modelPath)
-  const listed = await readTextureVersions(ctx, newExec('owned-session', []), {})
-  const { models, ...rest } = listed
-  assert.deepEqual(rest, complete)
-  assert.deepEqual(models, [complete.source])
+  assert.deepEqual(await readTextureVersions(ctx, newExec('owned-session', []), {}), complete)
   assert.equal(calls.filter(command => command.includes('--download')).length, 2)
 })
 

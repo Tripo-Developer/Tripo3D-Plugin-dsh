@@ -6,7 +6,8 @@ import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { recordSubmittedTask, registerTaskRecovery, registerTaskRecoveryRemote } from '../plugin/resume.js'
 import { registerTaskTool } from '../plugin/task.js'
-import { foldTripoAssetEvent, latestTaskReceipt, parseTripoAssetState, readAssetHistory, readTaskReceipt, readTripoAssetLine, readWorkspaceModel, workspaceGlbPath, emptyTripoAssets } from '../plugin/workspace.js'
+import { latestTaskReceipt, readAssetHistory, readTaskReceipt, readWorkspaceModel, workspaceGlbPath } from '../plugin/workspace.js'
+import { normalizeMockTripoCommand } from './cli-command-helper.mjs'
 
 const taskId = '2121a32d-4b39-45c2-b54a-591bca03d317'
 const otherTaskId = '08ffa228-6636-4c15-ada2-1b814a150bf5'
@@ -32,21 +33,33 @@ test('assembles native byte windows only after the complete-file cap rejects the
   assert.equal(result.value.version, 'stable')
 })
 
-test('only indexes saved Tripo downloads paired with their exact tool calls', () => {
+test('only indexes saved Tripo downloads paired with their exact tool calls or 0.2.3 tripo-asset commands', () => {
   const modelPath = 'tripo-task-2121a32d-abc123/model.glb'
+  const otherModelPath = 'tripo-task-08ffa228-def456/model.glb'
   const receipt = { ...request, modelPath, status: 'success' }
+  const legacyReceipt = { taskId: otherTaskId, region: 'cn', profile: 'studio', modelPath: otherModelPath, status: 'success', prompt: 'bronze shield' }
   const call = (seq, name) => ({ event: { seq, type: 'tool/call', data: { name, callId: String(seq) } } })
-  const result = (seq, callId, value, isError = false) => ({
+  const result = (seq, callId, value, isError = false, useSourceCallId = false) => ({
     event: { seq, time: seq, type: 'tool/result', data: {
-      message: { toolCallId: String(callId), isError, content: [{ type: 'text', text: JSON.stringify(value) }] },
+      message: {
+        ...(useSourceCallId ? { source: { callId: String(callId) } } : { toolCallId: String(callId) }),
+        isError,
+        content: [{ type: 'text', text: JSON.stringify(value) }],
+      },
     } },
   })
   assert.deepEqual(readAssetHistory([
     call(1, 'another_plugin'), result(2, 1, receipt),
-    call(3, 'tripo_task'), result(4, 3, receipt),
+    call(3, 'tripo_task'), result(4, 3, receipt, false, true),
     call(5, 'tripo_batch'), result(6, 5, { tasks: [{ ...receipt, modelPath: '../secret.glb' }, receipt] }),
     call(7, 'tripo_task'), result(8, 7, receipt, true),
-  ]), [{ ...receipt, seq: 6, time: 6 }])
+    { event: { seq: 9, type: 'command/run', data: { name: 'tripo', commandId: 'cmd-1' } } },
+    { event: { seq: 10, time: 10, type: 'command/done', data: { commandId: 'cmd-1', text: `tripo-asset ${JSON.stringify(legacyReceipt)}` } } },
+    { event: { seq: 11, time: 11, type: 'command/done', data: { commandId: 'untracked', text: `tripo-asset ${JSON.stringify(receipt)}` } } },
+  ]), [
+    { ...receipt, seq: 6, time: 6 },
+    { ...legacyReceipt, seq: 10, time: 10 },
+  ])
 })
 
 test('GLB document addresses preserve paths and cannot switch the source session', () => {
@@ -127,10 +140,11 @@ async function harness(t, replies, mode = 'workspace-write', switchedRoot) {
         assert.equal(spec.signal, abort.signal)
         assert.equal(spec.sandboxPolicy, policy)
         assert.equal(spec.dshEnv.DSH_SESSION_ID, session.id)
-        assert.match(spec.command, /^tripo (whoami|task get) /)
-        calls.push(spec.command)
+        const normalized = normalizeMockTripoCommand(spec.command)
+        assert.match(normalized, /^tripo (whoami|task get) /)
+        calls.push(normalized)
         const reply = replies[calls.length - 1]
-        return { async result() { return typeof reply === 'function' ? await reply(spec.command, root) : reply } }
+        return { async result() { return typeof reply === 'function' ? await reply(normalized, root) : reply } }
       },
     },
   })
@@ -201,15 +215,11 @@ test('downloads only a successful task and returns a workspace-relative GLB in t
     const directory = command.match(/--out (tripo-task-[A-Za-z0-9-]+) --json/)[1]
     const modelPath = `${directory}/model.glb`
     await writeFile(join(cwd, modelPath), 'GLB fixture')
-    await writeFile(join(cwd, `${directory}/preview.png`), 'PNG')
-    await writeFile(join(cwd, `${directory}/model.fbx`), 'FBX')
-    return reply({ task_id: taskId, status: 'success', files: [modelPath, `${directory}/preview.png`, `${directory}/model.fbx`] })
+    return reply({ task_id: taskId, status: 'success', files: [modelPath, `${directory}/preview.png`] })
   }])
   const value = await tool.execute({ ...request, download: true }, exec)
   assert.equal(value.status, 'success')
   assert.equal(value.modelPath, `${(await readdir(root))[0]}/model.glb`)
-  assert.equal(value.previewPath, value.modelPath.replace(/model\.glb$/, 'preview.png'))
-  assert.equal(value.exportPath, value.modelPath.replace(/model\.glb$/, 'model.fbx'))
   assert.deepEqual(readTaskReceipt(tool.output.render(request, value)), value)
   assert.match(calls[2], new RegExp(`^tripo task get ${taskId} --download --out tripo-task-`))
 })
@@ -296,9 +306,10 @@ async function recoveryHarness(t, replies, events = [], firstOwnedSeq = 0) {
     shell: { resolve: value => value, async execute(spec) {
       assert.equal(spec.workdir, root)
       assert.equal(spec.sandboxPolicy.mode, 'read-only')
-      assert.match(spec.command, /^tripo (whoami|task get) /)
-      assert.doesNotMatch(spec.command, /--download/)
-      calls.push(spec.command)
+      const normalized = normalizeMockTripoCommand(spec.command)
+      assert.match(normalized, /^tripo (whoami|task get) /)
+      assert.doesNotMatch(normalized, /--download/)
+      calls.push(normalized)
       const next = replies.shift()
       return { result: async () => typeof next === 'function' ? await next(spec) : next }
     } },
@@ -404,77 +415,4 @@ test('the DSH recovery endpoint never resolves agents for unrelated sessions', a
   assert.deepEqual(lookups, [agent.session.id])
   assert.equal((await waitForTaskRecovery(recovery, agent)).length, 1)
   assert.ok(calls.every(command => command === 'tripo whoami --json --profile studio'))
-})
-
-test('folds a finished panel command into the asset projection', () => {
-  const modelPath = 'tripo-task-2121a32d-abc123/model.glb'
-  const previewPath = 'tripo-task-2121a32d-abc123/preview.png'
-  const line = `Ready.\ntripo-asset ${JSON.stringify({ ...request, status: 'success', modelPath, previewPath, operation: 'generate', prompt: 'A clay cat' })}`
-  let state = emptyTripoAssets()
-  state = foldTripoAssetEvent(state, { type: 'command/run', seq: 4, time: 4, data: { name: 'tripo', commandId: 'c1', args: 'ready' } })
-  state = foldTripoAssetEvent(state, { type: 'command/done', seq: 5, time: 5, data: { commandId: 'c1', kind: 'success', text: line } })
-  assert.equal(state.view, state.view)
-  assert.equal(readTripoAssetLine(line).prompt, 'A clay cat')
-  assert.deepEqual(state.assets, [{ ...request, status: 'success', modelPath, previewPath, operation: 'generate', prompt: 'A clay cat', seq: 5, time: 5 }])
-  assert.equal(foldTripoAssetEvent(state, { type: 'command/done', seq: 6, time: 6, data: { commandId: 'other', text: line } }), state)
-})
-
-const quoteId = '5d2f1c3e-7a4b-4c1d-9e8f-0a1b2c3d4e5f'
-const batchId = '6e3f2d4c-8b5a-4d2e-8f9a-1b2c3d4e5f60'
-
-function assetEvents() {
-  let seq = 0
-  return {
-    call: (name, callId, args) => ({ seq: ++seq, time: seq, type: 'tool/call', data: { name, callId, arguments: JSON.stringify(args) } }),
-    result: (callId, value) => ({ seq: ++seq, time: seq, type: 'tool/result', data: {
-      message: { toolCallId: callId, content: [{ type: 'text', text: JSON.stringify(value) }] },
-    } }),
-  }
-}
-
-test('labels downloaded tasks with the prompt from their single or batch estimate', () => {
-  const { call, result } = assetEvents()
-  const records = [
-    call('tripo_estimate', 'e1', { operation: 'generate', region: 'cn', prompt: 'A clay cat' }),
-    result('e1', { quoteId, operation: 'generate', region: 'cn', profile: 'studio', prompt: ' A clay cat ', estimatedCredits: 10 }),
-    call('tripo_submit', 's1', { quoteId }),
-    result('s1', { ...request, status: 'queued' }),
-    call('tripo_batch_estimate', 'e2', { prompts: ['A crate', 'An arch'], region: 'cn', profile: 'studio' }),
-    result('e2', { batchId, region: 'cn', profile: 'studio', items: [{ prompt: 'A crate' }, { prompt: 'An arch' }] }),
-    call('tripo_batch_submit', 's2', { batchId }),
-    result('s2', { batchId, status: 'partial', tasks: [{ index: 1, region: 'cn', status: 'notSubmitted' }, { ...request, index: 2, taskId: otherTaskId, status: 'queued' }] }),
-    call('tripo_task', 't1', request),
-    result('t1', { ...request, status: 'success', modelPath: 'tripo-task-2121a32d-abc123/model.glb' }),
-    call('tripo_batch', 't2', {}),
-    result('t2', { tasks: [{ ...request, taskId: otherTaskId, status: 'success', modelPath: 'tripo-task-08ffa228-def456/model.glb' }] }),
-    call('tripo_task', 't3', request),
-    result('t3', { ...request, status: 'success', modelPath: 'tripo-task-2121a32d-xyz789/model.glb' }),
-  ]
-  const assets = readAssetHistory(records.map(event => ({ event })))
-  assert.deepEqual(assets.map(asset => [asset.taskId, asset.operation, asset.prompt, asset.modelPath]), [
-    [taskId, 'generate', 'A clay cat', 'tripo-task-2121a32d-xyz789/model.glb'],
-    [otherTaskId, 'generate', 'An arch', 'tripo-task-08ffa228-def456/model.glb'],
-  ])
-})
-
-test('restores pending prompt labels and reads asset rows saved without them', () => {
-  const { call, result } = assetEvents()
-  const fold = (state, events) => events.reduce(foldTripoAssetEvent, state)
-  const quoted = fold(emptyTripoAssets(), [
-    call('tripo_estimate', 'e1', { operation: 'generate', region: 'cn', prompt: 'A clay cat' }),
-    result('e1', { quoteId, operation: 'generate', region: 'cn', prompt: 'A clay cat', estimatedCredits: 10 }),
-    call('tripo_submit', 's1', { quoteId }),
-  ])
-  const restored = parseTripoAssetState(JSON.parse(JSON.stringify(quoted)))
-  assert.deepEqual(restored.labels, { s1: { operation: 'generate', prompt: 'A clay cat' } })
-  const done = fold(restored, [
-    result('s1', { ...request, status: 'queued' }),
-    call('tripo_task', 't1', request),
-    result('t1', { ...request, status: 'success', modelPath: 'tripo-task-2121a32d-abc123/model.glb' }),
-  ])
-  assert.equal(done.assets[0].prompt, 'A clay cat')
-  assert.deepEqual(done.labels, {})
-  const { labels, ...legacy } = done
-  assert.deepEqual(parseTripoAssetState(JSON.parse(JSON.stringify(legacy))).labels, {})
-  assert.deepEqual(parseTripoAssetState(JSON.parse(JSON.stringify(legacy))).assets, done.assets)
 })

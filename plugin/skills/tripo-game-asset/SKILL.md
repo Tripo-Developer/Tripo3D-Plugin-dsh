@@ -6,7 +6,7 @@ description: Recipes for producing game-ready 3D assets with Tripo and wiring th
 # Game asset pipeline
 
 Recipes on top of the `tripo-3d` skill. Read that skill first for the shell
-requirement, the command form, auth, the blocking behaviour of `tripo make`, exit
+requirement, the command form, auth, non-blocking DSH `tripo` (`ctx.jobs`) vs standalone shell `tripo make` execution, exit
 codes, credit rules and the parameter rules that fail quietly. Every `tripo ...`
 command here uses that skill's command form:
 `TRIPO_CLIENT_APP=deepseek TRIPO_DISTRIBUTION_CHANNEL=deepseek_plugin tripo <args>`
@@ -14,15 +14,35 @@ after the main skill's latest-version check
 on POSIX, or the PowerShell equivalent from that skill. Repeat both tags on each
 command in a pipeline; a prefix before the first command does not tag the rest. Every recipe here is a shell
 command: if this environment cannot execute shell commands, stop and tell the user
-what is blocked instead of pretending to run them. Every recipe also spends credits,
-so it goes through that skill's "Plan first, run after the user confirms" step —
-list each API call the recipe makes and its estimated cost, get a yes, run, then
-report the billed total **and** the per-task breakdown.
+what is blocked instead of pretending to run them. Every recipe also spends credits:
+inside DSH, invoke the native `tripo` tool directly so its parallel `whoami` +
+`--dry-run` preflight presents DSH's single native approval card (or runs directly
+in Full access mode); in a standalone shell outside DSH, present the plan and cost
+estimate first, get a yes, run, and in both cases report the billed total **and**
+the per-task breakdown.
 
 The point of these recipes is that assets land in the project's own directory
 structure. Always pass `-o` pointing at wherever the project keeps its art. `-o` is
 the parent directory (see `tripo-3d`), so move the files to their final location
 afterwards if the user named a specific path.
+
+## Auto-detect local engine, DCC and 3D-printing workspace context
+
+Before choosing `face_limit`, `pbr`, rig `--spec` or export format, inspect the current
+workspace root for existing project markers and align your plan automatically:
+
+| detected marker in workspace | target pipeline | recommended defaults (confirm in plan before spending) |
+| --- | --- | --- |
+| `ProjectSettings/ProjectVersion.txt` + `Packages/manifest.json` | Unity (URP / HDRP / Built-in) | `P2`, `FBX` (`pivot_to_center_bottom=true`), `--spec unity` for humanoid rigs; enable `-p pbr=true` only when URP Lit / HDRP Lit materials are requested |
+| `*.uproject` | Unreal Engine 5 | `P2` (or `H3.5` for Nanite static hero meshes), `FBX`, `--spec unreal` (v3.0 rig), `scale_factor` / `pivot_to_center_bottom=true` |
+| `project.godot` | Godot 4 | `P2`, `GLB` (`-p compress=geometry` optional), `face_limit` matched to mobile/desktop target |
+| `package.json` with `three`, `@react-three/fiber` or `babylonjs` | WebGL / Three.js | `P2`, `GLB` (`-p compress=geometry`), keep triangle budget lean (`3000–20000`) |
+| `*.blend` or Blender Python scripts | Blender / DCC handoff | `P2` with `-p quad=true` (`FBX`, `fbx_preset=blender`) for subdivision editing, or `H3.5` for high-detail sculpt base; compose with Blender tools/plugins in DSH when available |
+| `*.3mf`, PrusaSlicer / Bambu / Orca configs | 3D printing | `H3.5` or `P2` with `-p texture=false -p pbr=false -p auto_size=true`, export `STL` or `3MF` (`flatten_bottom=true`) |
+
+When composing multi-plugin pipelines in DSH Creator Mode, sibling plugins can invoke
+`ctx.tripo` (`models`, `account`, `balance`, `plan`, `task`, `signIn`, `run`) directly
+via `inject: ['tripo']` without spawning raw shell scripts.
 
 ## Choose topology and geometry for the intended use
 
@@ -62,8 +82,13 @@ Check the selected model's capabilities against the project budget:
 - **P1** (`--model tripo-p1`, 50–20000 faces) — an optional lower cost alternative
   (30–50 generation credits), used only when the user names it or picks it.
   A small budget or low-poly style alone does not force this version; no quads.
-- **H v3.1** (`--model tripo-v3.1`) — select for dense source geometry, budgets
-  beyond P2's limits, or `smart_low_poly`, `generate_parts` and `geometry_quality`,
+- **H3.5** (`--model tripo-v3.5` / `--model H3.5`, wire `v3.5-20261108`) — flagship dense
+  geometry model with `-p upscale=true` for low-resolution reference images, `geometry_quality=detailed`
+  (+15 credits) and `generate_parts` (+30 credits); strips `quad` and `smart_low_poly`.
+  Note: `/v3/animations/rig` requires input meshes `<= 100,000` faces and `<= 150 MB`, so
+  decimate dense H3.5/H3.1 meshes before rigging.
+- **H v3.1** (`--model tripo-v3.1`) — select for dense source geometry with `quad` or
+  `smart_low_poly`, budgets beyond P2's limits, or `generate_parts` and `geometry_quality`,
   which P1/P2 do not support. `smart_low_poly` uses 500–20000 tri / 500–10000 quad;
   a dense source can instead be reduced into LODs (next section).
 
@@ -74,9 +99,10 @@ tripo make "an ornate treasure chest, fantasy style" --for game-pc --model tripo
   -p pbr=false -o ./assets/models --json --yes
 ```
 
-For a set of props, generate them one at a time and check each `preview.png` before
-continuing — a bad seed early is cheaper to catch than at the end of a batch. For
-genuinely large sets use `tripo batch run manifest.yaml`, which is resumable.
+For a set of props, generate them one at a time and check each `preview` render
+(`preview.webp` / `preview.png` from the result JSON) before continuing — a bad seed
+early is cheaper to catch than at the end of a batch. For genuinely large sets use
+`tripo batch run manifest.yaml`, which is resumable.
 
 ## LOD chain from one source
 
@@ -220,4 +246,4 @@ is disabled; use `source_task_id` to fetch the source GLB when needed. Other pre
 generally put the final output at `model_file`. Do the
 integration work the user actually asked for — add the loader call, register the
 prefab, update the asset manifest — rather than stopping at "the file is generated".
-Check `preview.png` first so a wrong asset does not get wired in.
+Check the `preview` render from the result JSON first so a wrong asset does not get wired in.
