@@ -212,19 +212,23 @@ export function ModelOperationForm({ api, submitQuote, commands, sessionId, sour
       <label>{t('generatePrompt')}
         <textarea value={value} maxLength={1000} rows={3} disabled={Boolean(busy) || files.length > 0} onChange={event => { setValue(event.target.value); resetQuote() }} />
       </label>
-      <label>{t('generateModel')}
-        <MenuSelect label={t('generateModel')} size="md" className="tripo-dsh-wide" value={model} disabled={Boolean(busy)}
-          options={generationModels.map(item => ({ id: item, label: item }))} onChange={next => { setModel(next); resetQuote() }} />
-      </label>
-      <Checkbox checked={textured} disabled={Boolean(busy)} label={t('generateTexture')} onChange={next => { setTextured(next); resetQuote() }} />
-      <label>{t('imageFiles')}
-        <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden disabled={Boolean(busy) || !commands}
-          onChange={event => { addImages(event.target.files); event.target.value = '' }} />
-        <Button variant="outline" size="sm" icon={<IconUploadOutlineRegular />} disabled={Boolean(busy) || !commands}
-          onClick={() => fileInput.current?.click()}>{t('chooseImages')}</Button>
-      </label>
-      <ImageList files={files} t={t} onClear={() => { setFiles([]); resetQuote() }} />
-      {commands ? <p>{t('imageDropHint')}</p> : <p>{t('imageNeedsChat')}</p>}
+      <div className="tripo-dsh-model-options">
+        <label>{t('generateModel')}
+          <MenuSelect label={t('generateModel')} size="md" className="tripo-dsh-wide" value={model} disabled={Boolean(busy)}
+            options={generationModels.map(item => ({ id: item, label: item }))} onChange={next => { setModel(next); resetQuote() }} />
+        </label>
+        <Checkbox checked={textured} disabled={Boolean(busy)} label={t('generateTexture')} onChange={next => { setTextured(next); resetQuote() }} />
+      </div>
+      <div className="tripo-dsh-references">
+        <label>{t('imageFiles')}
+          <input ref={fileInput} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden disabled={Boolean(busy) || !commands}
+            onChange={event => { addImages(event.target.files); event.target.value = '' }} />
+          <Button variant="outline" size="sm" icon={<IconUploadOutlineRegular />} disabled={Boolean(busy) || !commands}
+            onClick={() => fileInput.current?.click()}>{t('chooseImages')}</Button>
+        </label>
+        <ImageList files={files} t={t} onClear={() => { setFiles([]); resetQuote() }} />
+        <p>{t(commands ? 'imageDropHint' : 'imageNeedsChat')}</p>
+      </div>
     </> : rig || motion ? <label>{t(rig ? 'rigBodyType' : 'motionPreset')}
       <MenuSelect label={t(rig ? 'rigBodyType' : 'motionPreset')} size="md" className="tripo-dsh-wide" value={value} disabled={Boolean(busy)}
         placeholder={t(rig ? 'rigChooseBodyType' : 'motionChoose')} onChange={next => { setValue(next); resetQuote() }}

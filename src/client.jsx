@@ -246,13 +246,13 @@ function ModelPreview({ bytes, t, comparisonView, onSnapshot }) {
       {!playMode && ready && result.clips.length > 0 && <div className="tripo-dsh-controls tripo-dsh-animation">
         <label>
           {t('animationClip')}
-          <MenuSelect label={t('animationClip')} variant="toolbar" value={String(clipIndex)} onChange={(id) => {
+          <MenuSelect label={t('animationClip')} value={String(clipIndex)} onChange={(id) => {
             const index = Number(id)
             viewer.current?.selectClip(index)
             setClipIndex(index)
           }} options={result.clips.map((clip, index) => ({ id: String(index), label: clip.name || t('unnamedClip', { number: index + 1 }) }))} />
         </label>
-        <Button variant="toolbar" size="sm" onClick={() => viewer.current?.setPlaying(!playing)}>{t(playing ? 'pause' : 'play')}</Button>
+        <Button variant="ghost" size="sm" onClick={() => viewer.current?.setPlaying(!playing)}>{t(playing ? 'pause' : 'play')}</Button>
         <Checkbox checked={loop} label={t('loop')} onChange={(enabled) => {
           viewer.current?.setLoop(enabled)
           setLoop(enabled)
@@ -261,34 +261,34 @@ function ModelPreview({ bytes, t, comparisonView, onSnapshot }) {
       {snapshot && <p role="status">{t(snapshot.key, { path: snapshot.path })}</p>}
       <div className="tripo-dsh-controls tripo-dsh-toolbar">
         {!playMode && <>
-          <MenuSelect label={t('displayMode')} variant="toolbar" value={displayMode} disabled={!ready} onChange={(mode) => {
+          <MenuSelect label={t('displayMode')} value={displayMode} disabled={!ready} onChange={(mode) => {
             viewer.current?.setDisplayMode(mode)
             setDisplayMode(mode)
           }} options={['textured', 'clay', 'normal'].map(mode => ({ id: mode, label: t(`display_${mode}`) }))} />
-          <MenuSelect label={t('lighting')} variant="toolbar" value={lighting} disabled={!ready} onChange={(mode) => {
+          <MenuSelect label={t('lighting')} value={lighting} disabled={!ready} onChange={(mode) => {
             viewer.current?.setLighting(mode)
             setLighting(mode)
           }} options={['studio', 'flat'].map(mode => ({ id: mode, label: t(`lighting_${mode}`) }))} />
-          <Button variant="toolbar" size="sm" aria-pressed={wireframe} disabled={!ready} onClick={() => {
+          <Button variant="ghost" size="sm" aria-pressed={wireframe} disabled={!ready} onClick={() => {
             viewer.current?.setWireframe(!wireframe)
             setWireframe(!wireframe)
           }}>{t('wireframe')}</Button>
-          {ready && result.boneCount > 0 && <Button variant="toolbar" size="sm" aria-pressed={skeletonVisible} onClick={() => {
+          {ready && result.boneCount > 0 && <Button variant="ghost" size="sm" aria-pressed={skeletonVisible} onClick={() => {
             viewer.current?.setSkeletonVisible(!skeletonVisible)
             setSkeletonVisible(!skeletonVisible)
           }}>{t('showSkeleton')}</Button>}
-          <Button variant="toolbar" size="sm" aria-pressed={rotating} disabled={!ready} onClick={() => {
+          <Button variant="ghost" size="sm" aria-pressed={rotating} disabled={!ready} onClick={() => {
             viewer.current?.setAutoRotate(!rotating)
             setRotating(!rotating)
           }}>{t('autoRotate')}</Button>
-          <Button variant="toolbar" size="sm" aria-pressed={background === 'light'} onClick={() => {
+          <Button variant="ghost" size="sm" aria-pressed={background === 'light'} onClick={() => {
             setBackground(background === 'light' ? 'dark' : 'light')
           }}>{t('lightBackground')}</Button>
-          {onSnapshot && <Button variant="toolbar" size="sm" disabled={!ready || snapshot?.key === 'snapshotSaving'}
+          {onSnapshot && <Button variant="ghost" size="sm" disabled={!ready || snapshot?.key === 'snapshotSaving'}
             onClick={() => void takeSnapshot()}>{t('snapshot')}</Button>}
-          <Button variant="toolbar" size="sm" disabled={!ready} onClick={() => viewer.current?.reset()}>{t('reset')}</Button>
+          <Button variant="ghost" size="sm" disabled={!ready} onClick={() => viewer.current?.reset()}>{t('reset')}</Button>
         </>}
-        {ready && result.canPlay && <Button ref={playToggle} variant="toolbar" size="sm" onPointerDown={(event) => {
+        {ready && result.canPlay && <Button ref={playToggle} variant="ghost" size="sm" onPointerDown={(event) => {
           if (playMode) event.preventDefault()
         }} onClick={() => {
           viewer.current?.setPlayMode(!playMode)
@@ -514,25 +514,31 @@ function AssetWorkspace({ task, sessionId, tab, paneId, sidebarRight, textureApi
     }
   }, [tab.visible, active.modelPath, split, wide, viewer?.path, viewer?.tabId])
   const formSource = currentStage?.id === 'texture' || currentStage?.id === 'generate' ? source : active
-  return <div ref={root} className="tripo-dsh-studio" data-split={split || undefined}>
+  const inlinePreview = tab.visible && !split && Boolean(active.modelPath)
+  return <div ref={root} className="tripo-dsh-studio" data-preview={inlinePreview || undefined}>
+    {inlinePreview && <div className="tripo-dsh-viewport">
+      <FilePreview key={active.modelPath} path={active.modelPath}
+        readFile={readFile} t={t} comparisonView={compare ? view : undefined} modelCache={modelCache}
+        onSnapshot={commands && ((modelPath, blob) => saveSnapshot(commands, sessionId, modelPath, blob))} />
+    </div>}
     <div className="tripo-dsh-stage">
       <header className="tripo-dsh-head">
         <strong title={active.taskId}>{active === source ? taskLabel(active, t) : versionLabel(active)}</strong>
         <span className="tripo-dsh-status"><StateDot state={stateDot(active.status)} />{taskStatus(active, t)}</span>
+        <TaskActions task={active} inputActions={inputActions} useInput={useInput} t={t}
+          canContinue={Boolean(active.modelPath)} inlineOperations={Boolean(textureApi)} />
         {(active.status === 'queued' || active.status === 'running') && <TaskProgress task={active} t={t} />}
-        {active.errorCode && <p>{t(`error_${active.errorCode}`)}</p>}
+        {active.errorCode && <p className="tripo-dsh-error">{t(`error_${active.errorCode}`)}</p>}
       </header>
-      {currentStage && <SegmentedControl id={stageId} value={currentStage.id} label={t('stages')} onChange={setStage}
-        options={stages.map(item => ({ value: item.id, label: t(`stage_${item.id}`), title: t(`stage_${item.id}`), disabled: !item.enabled }))} />}
+      {currentStage && <div className="tripo-dsh-stages">
+        <SegmentedControl id={stageId} value={currentStage.id} label={t('stages')} onChange={setStage}
+          options={stages.map(item => ({ value: item.id, label: t(`stage_${item.id}`), title: t(`stage_${item.id}`), disabled: !item.enabled }))} />
+      </div>}
       {textureApi && currentStage && <div role="tabpanel" id={`${stageId}-${currentStage.id}-panel`} aria-labelledby={`${stageId}-${currentStage.id}`}>
         <ModelOperationForm key={`${currentStage.id}/${taskRecoveryKey(formSource)}`} api={textureApi} submitQuote={submitQuote}
           commands={commands} sessionId={sessionId} source={currentStage.id === 'generate' ? undefined : formSource} operation={currentStage.id} t={t} onSubmitted={onSubmitted}
           {...(currentStage.id === 'generate' ? { incoming, onIncoming: () => requestImages(sessionId) } : {})} />
       </div>}
-      {(group.readFailed || child && (!child.modelPath && !child.exportPath || (child.operation !== 'retarget' && !source.modelPath))) && <Button variant="outline" size="sm"
-        onClick={() => setRevision(r => r + 1)}>{t('textureRefresh')}</Button>}
-      <TaskActions task={active} inputActions={inputActions} useInput={useInput} t={t}
-        canContinue={Boolean(active.modelPath)} inlineOperations={Boolean(textureApi)} />
       {(active.modelPath || active.exportPath) && <div className="tripo-dsh-files">
         {active.modelPath && <PathLabel path={active.modelPath} />}
         <div className="tripo-dsh-controls">
@@ -542,24 +548,26 @@ function AssetWorkspace({ task, sessionId, tab, paneId, sidebarRight, textureApi
       </div>}
       {fileError && <p role="status">{t('fileUnavailable')}</p>}
     </div>
-    {!split && <div className="tripo-dsh-viewport">
-      {tab.visible && active.modelPath && <FilePreview key={active.modelPath} path={active.modelPath}
-        readFile={readFile} t={t} comparisonView={compare ? view : undefined} modelCache={modelCache}
-        onSnapshot={commands && ((modelPath, blob) => saveSnapshot(commands, sessionId, modelPath, blob))} />}
+    {(group.versions.length > 0 || group.readFailed) && <div className="tripo-dsh-versions">
+      <header>
+        {t('modelVersion')}
+        {(group.readFailed || child && (!child.modelPath && !child.exportPath || (child.operation !== 'retarget' && !source.modelPath))) &&
+          <Button variant="ghost" size="sm" aria-label={t('textureRefresh')} onClick={() => setRevision(r => r + 1)}>{t('assetRefresh')}</Button>}
+      </header>
+      <ol className="tripo-dsh-timeline" aria-label={t('textureCompare')}>
+        {[source, ...group.versions].map(item => <li key={item.taskId}>
+          <button type="button" title={item.taskId} aria-pressed={active === item} onClick={() => {
+            if (item === source) setPreview(null)
+            else { setVersionId(item.taskId); showVersion(item.taskId) }
+          }}>
+            <TaskThumb path={item.previewPath || source.previewPath} readFile={readFile} label="" />
+            <span>{item === source ? t('textureOriginal') : versionLabel(item)}
+              <small>{taskStatus(item, t)} · {item.taskId.slice(0, 8)}</small>
+            </span>
+          </button>
+        </li>)}
+      </ol>
     </div>}
-    <ol className="tripo-dsh-timeline" aria-label={t('textureCompare')}>
-      <li><button type="button" aria-pressed={active === source} onClick={() => setPreview(null)}>
-        <TaskThumb path={source.previewPath} readFile={readFile} label={t('textureOriginal')} />
-        <span>{t('textureOriginal')}</span>
-        <small>{taskStatus(source, t)}</small>
-      </button></li>
-      {group.versions.map(item => <li key={item.taskId}><button type="button" aria-pressed={active.taskId === item.taskId && active !== source}
-        onClick={() => { setVersionId(item.taskId); showVersion(item.taskId) }}>
-        <TaskThumb path={item.previewPath || source.previewPath} readFile={readFile} label={versionLabel(item)} />
-        <span>{versionLabel(item)}</span>
-        <small>{item.modelPath || item.exportPath ? taskStatus(item, t) : t(item.operation === 'retarget' ? 'motionChildStatus' : item.operation === 'rig' ? 'rigChildStatus' : 'textureChildStatus', { id: item.taskId, status: taskStatus(item, t) })}</small>
-      </button></li>)}
-    </ol>
   </div>
 }
 
@@ -704,7 +712,7 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
     {ids.length === 0 ? (textureApi ? <ModelOperationForm api={textureApi} submitQuote={submitQuote} commands={commands} sessionId={sessionId}
       operation="generate" t={t} onSubmitted={(id, result) => remember(sessionId, [id], id, result)}
       incoming={incoming} onIncoming={() => requestImages(sessionId)} /> : <p>{t('noResults')}</p>) : <>
-      <div className="tripo-dsh-controls" aria-label={t('taskList')}>
+      <div className="tripo-dsh-controls tripo-dsh-tasks" role="group" aria-label={t('taskList')}>
         {ids.map(key => {
           const entry = tasks.get(key)
           const id = entry?.taskId ?? key
@@ -712,7 +720,10 @@ function Workspace({ sessionId, useTabInfo, useSessionStatus, renderFactorySlot,
           return <Pill key={key} active={key === selectedKey} aria-pressed={key === selectedKey} title={id} onClick={() => {
             remember(sessionId, [], key)
             tab.actions.openTab(tabKind, { params: { taskId: id, taskKey: key } })
-          }}>{entry ? <><TaskThumb path={entry.previewPath} readFile={readFile} label={taskLabel(entry, t)} />{taskLabel(entry, t)}</> : (isDemoTaskId(id) ? t(id) : id)}{repeated && ` · ${entry.region} · ${entry.profile ?? t('defaultProfile')}`}</Pill>
+          }}>
+            {entry && <TaskThumb path={entry.previewPath} readFile={readFile} label="" />}
+            <span>{entry ? taskLabel(entry, t) : isDemoTaskId(id) ? t(id) : id}{repeated && ` · ${entry.region} · ${entry.profile ?? t('defaultProfile')}`}</span>
+          </Pill>
         })}
       </div>
       {task ? <AssetWorkspace key={`${sessionId}/${selectedKey}`} task={task} sessionId={sessionId} tab={tab} paneId={pane?.id} sidebarRight={sidebarRight}
@@ -832,7 +843,9 @@ export async function apply(ctx) {
     const style = document.createElement('style')
     style.textContent = `
       .tripo-dsh-panel { box-sizing: border-box; height: 100%; overflow: auto; padding: 12px 16px 16px; container-type: inline-size; }
-      .tripo-dsh-panel:has(> .tripo-dsh-studio) { display: flex; flex-direction: column; gap: 12px; }
+      .tripo-dsh-panel:has(> .tripo-dsh-studio) { display: flex; flex-direction: column; gap: 16px; }
+      .tripo-dsh-panel:has(> .tripo-dsh-studio:not([data-preview])) { width: min(100%, 960px); margin-inline: auto; }
+      .tripo-dsh-panel:has(.tripo-dsh-stage:only-child), .tripo-dsh-panel:has(> .tripo-dsh-texture) { width: min(100%, 672px); margin-inline: auto; }
       .tripo-dsh-panel h2 { margin: 0 0 12px; font-size: 16px; font-weight: 500; }
       .tripo-dsh-panel p { margin: 8px 0 12px; color: var(--dsw-alias-label-secondary); }
       .tripo-dsh-panel button:not([class]) { padding: 5px 10px; border: 1px solid var(--dsw-alias-border-l3, #8886); border-radius: 8px; background: transparent; color: inherit; font: inherit; font-size: 13px; cursor: pointer; }
@@ -844,28 +857,35 @@ export async function apply(ctx) {
       .tripo-dsh-panel > .tripo-dsh-controls[aria-label] { margin: 0; }
       .tripo-dsh-panel > .tripo-dsh-controls[aria-label] > button { gap: 6px; max-width: 220px; overflow: hidden; white-space: nowrap; }
       .tripo-dsh-panel > .tripo-dsh-controls[aria-label] .tripo-dsh-thumb { flex: none; width: 16px; height: 16px; border-radius: 3px; }
-      .tripo-dsh-studio { display: flex; flex-direction: column; gap: 16px; }
+      .tripo-dsh-panel > .tripo-dsh-tasks { flex: none; max-height: 88px; overflow: auto; padding: 4px 0 12px; border-bottom: .5px solid var(--dsw-alias-border-l2); }
+      .tripo-dsh-tasks > button > span { overflow: hidden; text-overflow: ellipsis; }
+      .tripo-dsh-studio { display: flex; flex: none; flex-direction: column; gap: 16px; }
       .tripo-dsh-stage { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-      .tripo-dsh-panel .tripo-dsh-stage > * { margin: 0; }
+      .tripo-dsh-panel .tripo-dsh-stage > * { flex: none; margin: 0; }
       .tripo-dsh-panel .tripo-dsh-stage .tripo-dsh-controls { margin: 0; }
-      .tripo-dsh-stage [role="tablist"] { box-sizing: border-box; display: grid; width: 100%; }
-      .tripo-dsh-stage [role="tablist"] > button { min-width: 0; padding-inline: 2px; overflow: hidden; text-overflow: ellipsis; }
-      .tripo-dsh-head { display: flex; flex-direction: column; gap: 4px; }
+      .tripo-dsh-stages { overflow-x: auto; }
+      .tripo-dsh-stages [role="tablist"] { box-sizing: border-box; display: grid; width: max-content; min-width: 100%; }
+      .tripo-dsh-stages [role="tab"] { padding-inline: 4px; }
+      .tripo-dsh-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
       .tripo-dsh-head strong { font-size: 15px; font-weight: 500; line-height: 22px; overflow-wrap: anywhere; }
+      .tripo-dsh-head .tripo-dsh-status { margin-inline-end: auto; }
       .tripo-dsh-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
-      .tripo-dsh-panel .tripo-dsh-head p { margin: 0; font-size: 12px; color: var(--dsw-alias-state-error-primary, #e5484d); }
+      .tripo-dsh-head .tripo-dsh-progress, .tripo-dsh-panel .tripo-dsh-head p { flex-basis: 100%; margin: 0; font-size: 12px; }
+      .tripo-dsh-head .tripo-dsh-error { color: var(--dsw-alias-state-error-primary, #e5484d); }
       .tripo-dsh-files { display: flex; flex-direction: column; gap: 8px; padding-top: 16px; border-top: 0.5px solid var(--dsw-alias-border-l2, #8884); font-size: 12px; }
       .tripo-dsh-viewport { display: flex; flex-direction: column; min-width: 0; }
       .tripo-dsh-stagebox { position: relative; display: flex; flex-direction: column; min-height: 0; }
       .tripo-dsh-canvas { width: 100%; height: clamp(200px, 42vh, 480px); background: #202632; border-radius: 8px; overflow: hidden; }
       .tripo-dsh-canvas[data-play-mode="true"]:focus-within { outline: 2px solid var(--dsw-alias-link, #5472ff); outline-offset: 2px; }
       .tripo-dsh-stagebox .tripo-dsh-stats { position: absolute; top: 8px; inset-inline: 12px; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: rgb(255 255 255 / 60%); pointer-events: none; }
-      .tripo-dsh-overlay { position: absolute; inset-inline: 8px; bottom: 10px; display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: none; }
-      .tripo-dsh-stagebox .tripo-dsh-overlay > * { max-width: 100%; box-sizing: border-box; margin: 0; padding: 4px; border-radius: 12px; background: var(--dsw-alias-bg-layer-1, Canvas); color: var(--dsw-alias-label-primary, CanvasText); box-shadow: 0 2px 8px rgb(0 0 0 / 25%); pointer-events: auto; }
+      .tripo-dsh-overlay { display: flex; flex: none; flex-direction: column; }
+      .tripo-dsh-stagebox .tripo-dsh-overlay > * { max-width: 100%; box-sizing: border-box; margin: 0; padding: 4px; border-radius: var(--dsw-radius-md, 12px); color: var(--dsw-alias-label-primary, CanvasText); }
       .tripo-dsh-stagebox .tripo-dsh-overlay > p { padding: 4px 10px; font-size: 12px; overflow-wrap: anywhere; }
+      .tripo-dsh-panel .tripo-dsh-overlay { margin-top: 8px; border-radius: var(--dsw-radius-md, 12px); background: var(--dsw-alias-bg-module-platform); }
+      .tripo-dsh-panel .tripo-dsh-overlay > * { justify-content: center; }
       .tripo-dsh-stagebox[data-background="light"] .tripo-dsh-canvas { background: #e9ebef; }
       .tripo-dsh-stagebox[data-background="light"] .tripo-dsh-stats { color: rgb(0 0 0 / 55%); }
-      .tripo-dsh-toolbar { justify-content: center; gap: 2px; }
+      .tripo-dsh-overlay .tripo-dsh-toolbar { justify-content: center; gap: 2px; }
       .tripo-dsh-toolbar button[aria-pressed="true"] { background: var(--dsw-alias-button-ghost-active-fill, #ebeef2); }
       button.tripo-dsh-select { min-width: 0; max-width: 100%; justify-content: space-between; }
       .tripo-dsh-select > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -876,30 +896,33 @@ export async function apply(ctx) {
       .tripo-dsh-document { box-sizing: border-box; display: flex; flex-direction: column; height: 100%; }
       .tripo-dsh-document .tripo-dsh-stagebox { flex: 1; }
       .tripo-dsh-document .tripo-dsh-canvas { flex: 1; height: auto; min-height: 200px; border-radius: 0; }
+      .tripo-dsh-document .tripo-dsh-overlay { position: absolute; inset-inline: 8px; bottom: 10px; align-items: center; gap: 6px; pointer-events: none; }
+      .tripo-dsh-document .tripo-dsh-overlay > * { background: var(--dsw-alias-bg-layer-1, Canvas); box-shadow: var(--dsw-elevation-panel); pointer-events: auto; }
       .tripo-dsh-document > p { margin: 16px; }
-      .tripo-dsh-timeline { list-style: none; display: flex; gap: 8px; overflow: auto; margin: 0; padding: 0; }
-      .tripo-dsh-panel .tripo-dsh-timeline button { display: flex; flex-direction: column; align-items: stretch; gap: 4px; width: 132px; padding: 4px 4px 6px; border: 0; border-radius: 12px; text-align: start; }
-      .tripo-dsh-panel .tripo-dsh-timeline button[aria-pressed="true"] { background: var(--dsw-alias-interactive-bg-active, #8882); }
-      .tripo-dsh-timeline .tripo-dsh-thumb { width: 100%; height: 72px; border-radius: 8px; }
-      .tripo-dsh-timeline span, .tripo-dsh-timeline small { padding-inline: 4px; }
-      .tripo-dsh-timeline small { font-size: 12px; color: var(--dsw-alias-label-tertiary); overflow-wrap: anywhere; }
+      .tripo-dsh-versions { display: flex; flex-direction: column; min-width: 0; gap: 8px; }
+      .tripo-dsh-versions header { display: flex; align-items: center; justify-content: space-between; min-height: 28px; font-size: 13px; font-weight: 500; }
+      .tripo-dsh-timeline { list-style: none; display: flex; gap: 6px; overflow: auto; margin: 0; padding: 0; }
+      .tripo-dsh-timeline li { flex: none; }
+      .tripo-dsh-panel .tripo-dsh-timeline button { box-sizing: border-box; display: flex; align-items: center; gap: 8px; width: 100%; min-width: 132px; padding: 8px 10px; border: 0; border-radius: var(--dsw-radius-md, 12px); text-align: start; line-height: 20px; }
+      .tripo-dsh-panel .tripo-dsh-timeline button[aria-pressed="true"] { background: var(--dsw-alias-button-ghost-active-fill); box-shadow: inset 0 0 0 1px var(--dsw-alias-button-ghost-active-border); }
+      .tripo-dsh-panel .tripo-dsh-timeline button:focus-visible { outline-offset: -2px; }
+      .tripo-dsh-timeline .tripo-dsh-thumb { flex: none; width: 40px; height: 40px; border-radius: 8px; }
+      .tripo-dsh-timeline small { display: block; font-size: 12px; color: var(--dsw-alias-label-secondary); }
       .tripo-dsh-progress { display: block; }
       .tripo-dsh-progress progress { width: min(100%, 220px); height: 8px; }
       @container (min-width: 520px) {
-        .tripo-dsh-studio[data-split] { display: grid; grid-template-columns: minmax(240px, 1fr) minmax(120px, 152px); grid-template-rows: minmax(0, 1fr); flex: 1 1 0; min-height: 0; }
-        .tripo-dsh-studio[data-split] :is(.tripo-dsh-stage, .tripo-dsh-timeline) { min-height: 0; overflow: auto; }
-        .tripo-dsh-studio[data-split] .tripo-dsh-stage { padding-inline-end: 4px; }
-        .tripo-dsh-studio[data-split] .tripo-dsh-timeline { flex-direction: column; }
-        .tripo-dsh-studio[data-split] .tripo-dsh-timeline button { width: 100%; }
+        .tripo-dsh-studio:not([data-preview]) { flex-direction: row; flex: 1; min-height: 0; }
+        .tripo-dsh-studio:not([data-preview]) .tripo-dsh-stage { flex: 1; overflow: auto; padding-inline-end: 4px; }
+        .tripo-dsh-studio:not([data-preview]) .tripo-dsh-versions { box-sizing: border-box; flex: 0 0 clamp(200px, 30%, 264px); padding-inline-start: 16px; border-inline-start: .5px solid var(--dsw-alias-border-l2); }
+        .tripo-dsh-studio:not([data-preview]) .tripo-dsh-timeline { flex-direction: column; }
       }
-      @container (min-width: 760px) {
-        .tripo-dsh-studio:not([data-split]) { display: grid; grid-template-columns: minmax(240px, 300px) minmax(0, 1fr) minmax(120px, 152px); grid-template-rows: minmax(0, 1fr); flex: 1 1 0; min-height: 480px; }
-        .tripo-dsh-studio:not([data-split]) :is(.tripo-dsh-stage, .tripo-dsh-timeline) { min-height: 0; overflow: auto; }
-        .tripo-dsh-studio:not([data-split]) .tripo-dsh-stage { padding-inline-end: 4px; }
-        .tripo-dsh-studio:not([data-split]) .tripo-dsh-viewport .tripo-dsh-stagebox { flex: 1; }
-        .tripo-dsh-studio:not([data-split]) .tripo-dsh-viewport .tripo-dsh-canvas { flex: 1; height: auto; min-height: 240px; }
-        .tripo-dsh-studio:not([data-split]) .tripo-dsh-timeline { flex-direction: column; }
-        .tripo-dsh-studio:not([data-split]) .tripo-dsh-timeline button { width: 100%; }
+      @container (min-width: 640px) {
+        .tripo-dsh-studio[data-preview] { display: grid; grid-template-columns: clamp(280px, 40%, 380px) minmax(0, 1fr); grid-template-rows: minmax(320px, 1fr); flex: 1; min-height: 0; }
+        .tripo-dsh-studio[data-preview] .tripo-dsh-stage { overflow: auto; padding-inline-end: 4px; }
+        .tripo-dsh-viewport { grid-area: 1 / 2; overflow: auto; }
+        .tripo-dsh-viewport .tripo-dsh-stagebox { flex: 1; }
+        .tripo-dsh-viewport .tripo-dsh-canvas { flex: 1; height: auto; min-height: 200px; }
+        .tripo-dsh-studio[data-preview] .tripo-dsh-versions { grid-column: 1 / -1; }
       }
       .tripo-dsh-controls, .tripo-dsh-task { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
       .tripo-dsh-controls { margin-bottom: 12px; }
@@ -926,12 +949,17 @@ export async function apply(ctx) {
       .tripo-dsh-texture { display: flex; flex-direction: column; gap: 12px; margin: 0; }
       .tripo-dsh-texture h3, .tripo-dsh-panel section h3 { font-size: 14px; font-weight: 500; margin: 0 0 8px; }
       .tripo-dsh-texture h3 { margin: 0; font-size: 13px; }
+      .tripo-dsh-stage .tripo-dsh-texture h3 { display: none; }
       .tripo-dsh-texture label:not([class]) { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
       .tripo-dsh-texture textarea { display: block; width: 100%; box-sizing: border-box; resize: vertical; margin: 0; padding: 5px 8px; border: .5px solid var(--dsw-alias-border-l4, #8886); border-radius: var(--dsw-radius-md, 12px); outline: none; background: var(--dsw-alias-bg-layer-1, transparent); color: var(--dsw-alias-label-primary, inherit); font: inherit; font-size: 14px; line-height: 22px; }
       .tripo-dsh-texture textarea:focus { border-color: var(--dsw-alias-state-business-primary, #4176e6); }
-      .tripo-dsh-texture label > button { align-self: flex-start; }
-      .tripo-dsh-panel .tripo-dsh-texture p { margin: 0; font-size: 12px; }
-      .tripo-dsh-texture[data-dragging] { outline: 1px dashed var(--dsw-alias-link, #5472ff); outline-offset: 6px; border-radius: 8px; }
+      .tripo-dsh-panel .tripo-dsh-texture p { margin: 0; font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+      .tripo-dsh-model-options { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px 16px; }
+      .tripo-dsh-model-options > label:first-child { flex: 1 1 140px; min-width: 0; }
+      .tripo-dsh-model-options > label:last-child { min-height: 36px; }
+      .tripo-dsh-references { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px dashed var(--dsw-alias-border-l3); border-radius: var(--dsw-radius-md, 12px); }
+      .tripo-dsh-texture .tripo-dsh-references > label { flex-flow: row wrap; align-items: center; justify-content: space-between; }
+      .tripo-dsh-texture[data-dragging] .tripo-dsh-references { border-color: var(--dsw-alias-state-business-primary); background: var(--dsw-alias-interactive-bg-hover); }
       .tripo-dsh-images { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
       .tripo-dsh-images img { width: 48px; height: 48px; object-fit: cover; border-radius: 6px; background: var(--dsw-alias-bg-layer-2, #8881); }
       .tripo-dsh-panel .tripo-dsh-texture .tripo-dsh-price { padding: 10px 12px; border-radius: 10px; background: var(--dsw-alias-bg-layer-2, #8881); color: var(--dsw-alias-label-primary); }
