@@ -1,6 +1,6 @@
 {
   "name": "@vastai/tripo-dsh",
-  "version": "0.3.9",
+  "version": "0.3.0",
   "description": "Tripo 3D for DeepSeek Harness. Generate 3D models from text or images, retexture, decimate, rig, animate and preview GLB, FBX, OBJ and STL assets in the DSH workspace.",
   "keywords": [
     "dsh-plugin",

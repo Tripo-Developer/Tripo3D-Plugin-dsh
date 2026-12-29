@@ -1,52 +1,34 @@
 # Changelog
 
-## 0.3.9
+## 0.3.0
 
 - Extension-less live reference-image backdrop parity: extend `resolveInputImageForJob` and `isSafeRelativeInputImage` to sniff magic bytes on extension-less workspace images and symlink-safely stage `$DSH_HOME/attachments/v1/objects/<2hex>/<64hex>` chat image attachments into `tripo-out/.inputs/` so live `0%–99%` generation progress cards and the right-sidebar studio display reference thumbnails immediately for pasted chat images.
 
-## 0.3.8
-
 - DSH runtime boundary & asset format parity: sniff magic bytes during bundled `tripo-cli` artifact downloads so WebP renders are saved as `preview.webp` (eliminating `IMAGE_TYPE_MISMATCH` in DSH `read_image`), sniff extension-less DSH chat image/GLB attachments (`$DSH_HOME/attachments/v1/objects/...`) across input detection and multipart uploads, redirect `.tripo/context.json` into `$TRIPO_HOME/context.json` (keeping user Git repositories clean), suppress desktop `osascript`/`notify-send` popups inside DSH sandboxes, and support `.fbx`, `.obj`, and `.stl` task outputs (including `--for game-mobile`, `--for game-pc`, and `--for print`) across workspace bridging, studio auto-open, and `tripo_task` downloads.
 - Host sandbox & cold-session lifecycle hardening: verify `tripo-out` and bridged subdirectories step-by-step against symlinks and 36-char `task_id` collisions before any Host `mkdir`/`copyFile` in `-o <subdir>` bridging, replace continuous `2000ms` idle session polling with turn-transition and `visibilitychange` bounded sync (serving cached snapshots on unloaded cold DSH sessions without waking `resolveAgent`), expire `openedPreview` after a `15s` live window and guard historical collapsed card expansions from hijacking the 3D studio, merge normalized task receipts onto `tripo task get --download`, deduplicate right-sidebar version refreshes against active background `ctx.jobs` pollers, skip redundant `scutil`/`reg.exe` system-proxy probes in `cli-shim.js` subprocesses, and align `saveHostTripoApiKey` with the active CLI profile.
-
-## 0.3.7
 
 - Single native confirmation & streamlined starter workflows: update `tripo:compose`, the `Tripo 3D Creator` persona, bundled skills, and all 6 starter workflow draft prompts so clear creation requests invoke the native `tripo` tool directly (letting its parallel `whoami` + `--dry-run` preflight and single native DSH approval card—or Full access direct mode—replace redundant prose pre-questions and extra tool turns).
 - Background `ctx.jobs` & Full access parity for right-sidebar studio operations: wire right-sidebar retexturing, rigging, and motion retargeting (`tripoTexture.submit`) plus legacy quote submissions into detached `startSubmittedTaskJob` watching and `Full access` direct execution so closing the right sidebar never interrupts background completion or GLB auto-download.
 - Rendered `preview.png` thumbnails & zero-credit `tripo view` studio inspection: surface `preview.png` (`previewPath`) thumbnails on task cards and large-mesh (`> 2 MB`) loading backdrops, and allow `tripo` with `["view", "<workspace-file.glb|fbx|obj|stl>"]` to open any existing workspace 3D mesh directly inside the right-sidebar `Tripo 3D` studio at zero credits.
 
-## 0.3.6
-
 - Non-blocking generation & real-time progress streaming: load `@deepseek-ai/dsh-tool-jobs` inside the `Tripo 3D Creator` preset (`cordis.patch.yml`) so preset sessions never fall back to foreground turn blocking, register the adaptive `tripo:compose` system-prompt section guiding DSH sessions to invoke the native `tripo` tool (defaulting general props, game assets, and web models to fast editable `tripo-p2` topology while reserving dense H-series meshes for high-detail sculpts), return `{ status: "started", jobId }` immediately so chat turns never block, auto-open the right-sidebar `Tripo 3D` studio (even when previously collapsed) as soon as a background job starts, and stream `1s` live percentage progress, stage transitions (`starting` / `uploading` / `queued` / `running` / `downloading`), and image-to-3d reference backdrops to both the chat card and studio viewport (transitioning the chat card in place to the finished asset view upon completion).
 - Parallel preflight & Full access direct execution: execute `whoami` account checks and offline `--dry-run` planning concurrently via `Promise.all` to cut pre-approval latency in half, and run paid operations immediately without modal blocking when the user explicitly sets the DSH conversation preset to Full access (`permissionPresets` `danger-full-access` + `approval: "never"`), surfacing cumulative 100-credit spend milestones on the card.
 - Byte-level large-model loading progress & single-file task recovery: emit `(loadedBytes, totalBytes)` progress callbacks during chunked `readWorkspaceModel` reads so meshes over `2 MB` render a live `MB / MB (%)` progress bar in the 3D studio, and coalesce per-task recovery snapshots in place on disk without multiplying timestamped receipt files.
-
-## 0.3.5
 
 - Trans-Pacific polling livelock, pending-grant lifecycle & read-only `TRIPO_HOME` sandbox fix: replace fixed `3000ms` `setInterval` status polling during device-code sign-in with post-settlement `setTimeout` scheduling (preventing `>3s` international TLS handshakes from self-aborting mid-flight), apply validated `AccountStatus` mutations directly on `saveKey`/`setProxy`/`signOut`, unlink obsolete `pending-login.json` records when an API key is bound manually, and probe writability when `TRIPO_HOME` is inherited from the host environment so `workspace-write` sandboxes fall back cleanly to an isolated writable `TRIPO_HOME` instead of failing on `history.jsonl`.
 - Precision user-mistake & cross-region key diagnostics: detect when a valid China-mainland (`cn`) `tsk_` key is pasted under International (`ov`) or vice versa (`ERR_KEY_CROSS_REGION`), separate malformed keys (such as accidentally pasting a `sk-` LLM key), revoked keys (`ERR_KEY_INVALID`), and network/proxy timeouts (`ERR_KEY_NETWORK` with automatic proxy-form reveal) into distinct bilingual callout banners.
 - Strict manual proxy validation & closed-port guidance: reject `socks5://` and portless loopback/bare inputs with actionable HTTP/mixed-port guidance, guard against partial `****` password clobbering, and probe manual loopback proxy ports immediately on save so unauthenticated users are warned right away if their local proxy port is not listening.
 
-## 0.3.4
-
 - Full-flow E2E hardening & honest tri-state account/proxy UX: eliminate the 7-15s retry/SIGTERM UI freeze on unreachable status probes (`<= 5s` fast fail with structured `networkUnreachable` vs `authInvalid` classification), preserve stored regional account state (`maskedKey`, `region`, and dropdown sync) across page reloads when offline instead of misreporting `Not connected`, and add proactive regional site & proxy guidance (`developers.tripo3d.com` vs `developers.tripo3d.ai`).
 - Manual HTTP(S) proxy configuration & Host-to-sandbox proxy propagation: add one-click local HTTP(S) proxy override (`tripoAccount.setProxy`, for browser-only SwitchyOmega, PAC-only, or pure TUN setups), propagate Host-resolved proxy env into sandboxed `runTripo()` / `ctx.shellEnv`, fall back to direct routing on China-mainland (`cn`) endpoints when an auto-detected system proxy fails, and add a real-time Chinese/English UI language toggle across Plugin Settings, Asset Library, and Right-Sidebar Studio.
-
-## 0.3.3
 
 - Overseas (`ov`) browser sign-in & OS system-proxy alignment: auto-detect Windows WinINET Registry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`) and macOS `scutil --proxy` settings (with loopback TCP liveness checks so closed local proxy clients never poison direct China-mainland requests) across both Host account RPCs (`tripoAccount` / `tripo_sign_in`) and `cli-shim.js` subprocesses.
 - Cross-region device-login isolation & 1-click browser launch: cancel prior pending device-code watchers when switching between `cn` and `ov`, validate regional verification hosts (`developers.tripo3d.com` vs `developers.tripo3d.ai`), open the selected site's verification URL directly on sign-in click, redeem parked `pending-login.json` grants during status checks, block sandbox-trapped `tripo login` inside `DSH_SHELL=1`, and auto-refresh Plugin Settings and Right-Sidebar account badges on window focus and tool completion.
 
-## 0.3.2
-
 - Long-job & Windows cross-platform hardening: pass `onExpiry: 'none'` with a fused 30-minute `AbortSignal` on long `ctx.jobs` pipelines so DSH's 10-minute `maxTimeoutMs` clamp cannot prematurely terminate multi-step 3D jobs; normalize Windows drive-letter casing, 8.3 short paths, and drive-root (`D:\`) workspaces in symlink-safe GLB resolution; inject `TRIPO_DSH_HOST_CONFIG` when unprivileged Windows denies `symlinkSync` (`EPERM`) so named `--profile` lookups work without Developer Mode; and retry transient Windows Defender `EPERM`/`EACCES` locks on atomic JSON renames.
-
-## 0.3.1
 
 - Windows PowerShell & Electron Desktop compatibility: replace inline `node -e` relay quoting in `runTripo()` with `cli-shim.js --dsh-argv-b64 <base64url>` and prepend PowerShell's `&` call operator (plus `''` single-quote escaping and `ELECTRON_RUN_AS_NODE=1`) so spaced executable paths like `DeepSeek Harness.exe` and prompts with quotes run cleanly under Windows PowerShell 5.1 and `pwsh`.
 - Diagnostic preservation: surface secret-redacted `stderr` tails in `extractCliError()` whenever a CLI or shell subprocess exits non-zero without structured JSON on `stdout`.
-
-## 0.3.0
 
 - Marketplace zero-dependency packaging: bundle `tripo-cli` (`0.11.6`) and `@deepseek-ai/schemastery` into `plugin/dist/`, remove `dependencies` from `plugin/package.json`, add bilingual `docs/detail.{zh,en}.md` (`meta.detail`), and disclose regional Tripo cloud data handling plus VAST/Tripo credit billing in `meta.description`.
 - Native thin-CLI architecture & sandbox hardening: ship `cli-shim.js` (`TRIPO_HOME` temporary directory isolation), `tripo_sign_in` host-side browser device login, unified `tripo` passthrough with `ctx.jobs` background streaming (`250ms` live progress), public `ctx.provide('tripo')` service + `cordisInspect` for Creator Mode, and `danger-full-access` confirmation fallback.
